@@ -270,6 +270,24 @@ void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes) {
     native_legacy_copy_n=native_legacy_copy_n+1;native_legacy_copy_last=ticks;native_legacy_copy_sum=native_legacy_copy_sum+ticks;
     if(ticks>native_legacy_copy_max)native_legacy_copy_max=ticks;
 }
+// The copy's time by destination mapping (NativeLegacyDisplay: 0 device, 1 write-combined with sheng-fb-wc): count, sum and maximum in
+// counter ticks. With sheng-fb-wc set, banner rows 8 (device) and 9 (write-combined) show them in milliseconds, so one boot with
+// sheng-fb-wc=2 (the two mappings alternate) compares them under the same frames.
+volatile uint64_t native_legacy_copy_by_mapping[2][3];
+void native_legacy_copy_mapping_observed(unsigned mapping,uint64_t ticks) {
+    if(mapping>1)return;
+    volatile uint64_t *m=native_legacy_copy_by_mapping[mapping];
+    m[0]=m[0]+1;m[1]=m[1]+ticks;if(ticks>m[2])m[2]=ticks;
+    static int show=-1;
+    if(show<0){unsigned v=0;PE_parse_boot_argn("sheng-fb-wc",&v,sizeof v);show=(v==1 || v==2);}
+    if(!show)return;
+    uint64_t hz;__asm__ volatile("mrs %0, cntfrq_el0":"=r"(hz));
+    const uint64_t perMs=hz/1000?hz/1000:1;
+    char line[48];
+    snprintf(line,sizeof line,"COPY %s n%llu last%llu mean%llu max%llu ms",mapping?"wc ":"dev",(unsigned long long)m[0],
+        (unsigned long long)(ticks/perMs),(unsigned long long)(m[1]/m[0]/perMs),(unsigned long long)(m[2]/perMs));
+    memcpy(boot_progress_ext[8+mapping],line,sizeof line);
+}
 volatile uint64_t native_legacy_b3a8_frame[20];
 // s: the twenty words described in NativeLegacyRequest.h, as decoded from one frame. The banner thread repaints the
 // extension rows every 500 ms, so the three lines go there: a displayStage line would be overwritten by the next frame.
