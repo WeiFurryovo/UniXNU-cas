@@ -270,9 +270,104 @@ void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes) {
     native_legacy_copy_n=native_legacy_copy_n+1;native_legacy_copy_last=ticks;native_legacy_copy_sum=native_legacy_copy_sum+ticks;
     if(ticks>native_legacy_copy_max)native_legacy_copy_max=ticks;
 }
+// sheng-fb-mapattrs: query a live kernel translation without reading pixels or changing mappings. Preserve PAR and IRQ state;
+// the caller samples adjacent frame pairs before/after the timed copy while all three maps are still alive.
+static uint64_t copyMapattrsPar(uintptr_t address) {
+    const boolean_t was=ml_set_interrupts_enabled(FALSE);
+    uint64_t saved,par;
+    __asm__ volatile("mrs %0, par_el1\n\tat s1e1r, %2\n\tisb\n\tmrs %1, par_el1\n\tmsr par_el1, %0\n\tisb"
+        : "=&r"(saved), "=&r"(par) : "r"(address) : "memory");
+    ml_set_interrupts_enabled(was);
+    return par;
+}
+enum {MapattrsMissing,MapattrsOverflow,MapattrsFault,MapattrsValid};
+struct CopyMapattrsPoint {uintptr_t va;uint64_t par,pa;unsigned state,attr;};
+struct CopyMapattrsRecord {
+    uint64_t frame;unsigned target,ready;
+    uintptr_t base[3];uint64_t length[3];
+    CopyMapattrsPoint points[2][3][3];
+};
+// First two frames, then latest device/WC sample. ready: 0 updating, 1 before only, 2 complete, 3 aborted.
+volatile CopyMapattrsRecord native_legacy_copy_mapattrs[4];
+static void copyMapattrsSample(uintptr_t base,uint64_t length,CopyMapattrsPoint *out) {
+    const unsigned state=(!base || !length)?MapattrsMissing:
+        (length-1>UINTPTR_MAX-base?MapattrsOverflow:MapattrsValid);
+    for(unsigned i=0;i<3;++i) {
+        CopyMapattrsPoint p={};p.state=state;
+        if(state==MapattrsValid) {
+            p.va=base+(i==0?0:i==1?length/2:length-1);
+            p.par=copyMapattrsPar(p.va);
+            if(p.par&1)p.state=MapattrsFault;
+            else {
+                p.attr=(unsigned)(p.par>>56);
+                // SM8250 PAR format: PA[47:12], irrespective of the kernel's page size.
+                p.pa=(p.par&0x0000fffffffff000ULL)|(p.va&0xfff);
+            }
+        }
+        out[i]=p;
+    }
+}
+static void copyMapattrsText(const volatile CopyMapattrsPoint *p,char out[3]) {
+    const char *special=nullptr;
+    for(unsigned i=0;i<3;++i) {
+        if(p[i].state!=MapattrsValid) {
+            special=p[i].state==MapattrsMissing?"--":p[i].state==MapattrsOverflow?"OV":"!!";
+            break;
+        }
+    }
+    if(!special && (p[0].attr!=p[1].attr || p[0].attr!=p[2].attr))special="MX";
+    if(special){out[0]=special[0];out[1]=special[1];}
+    else {const char hex[]="0123456789abcdef";out[0]=hex[(p[0].attr>>4)&15];out[1]=hex[p[0].attr&15];}
+    out[2]=0;
+}
+static void copyMapattrsPaText(const volatile CopyMapattrsRecord &r,unsigned phase,char out[4]) {
+    for(unsigned i=0;i<3;++i) {
+        const volatile CopyMapattrsPoint &d=r.points[phase][1][i],&w=r.points[phase][2][i];
+        out[i]=(d.state!=MapattrsValid || w.state!=MapattrsValid)?'?':d.pa==w.pa?'=':'!';
+    }
+    out[3]=0;
+}
+static void copyMapattrsLine(const volatile CopyMapattrsRecord &r,char line[48]) {
+    char attrs[2][3][3],pa[2][4];
+    for(unsigned phase=0;phase<2;++phase) {
+        for(unsigned map=0;map<3;++map)copyMapattrsText(r.points[phase][map],attrs[phase][map]);
+        copyMapattrsPaText(r,phase,pa[phase]);
+    }
+    const char sameVA=(!r.base[1] || !r.length[1] || !r.base[2] || !r.length[2])?'?':r.base[1]==r.base[2]?'=':'!';
+    snprintf(line,48,"%s%c S%s>%s D%s>%s W%s>%s V%c P%s>%s",r.ready==3?"ABT":"MAP",r.target?'w':'d',
+        attrs[0][0],attrs[1][0],attrs[0][1],attrs[1][1],attrs[0][2],attrs[1][2],sameVA,pa[0],pa[1]);
+}
+void native_legacy_copy_mapattrs_observed(uint64_t frame,unsigned phase,unsigned target,
+    uintptr_t source,uint64_t sourceBytes,uintptr_t device,uint64_t deviceBytes,uintptr_t wc,uint64_t wcBytes) {
+    if(!frame || phase>2 || target>1)return;
+    const uintptr_t base[3]={source,device,wc};const uint64_t length[3]={sourceBytes,deviceBytes,wcBytes};
+    const unsigned slot=2+target;
+    volatile CopyMapattrsRecord &recent=native_legacy_copy_mapattrs[slot];
+    if(phase && (recent.frame!=frame || recent.target!=target || recent.ready!=1))return;
+    CopyMapattrsPoint points[3][3]={};
+    for(unsigned map=0;map<3;++map)copyMapattrsSample(base[map],length[map],points[map]);
+    for(unsigned copy=0;copy<(frame<=2?2U:1U);++copy) {
+        volatile CopyMapattrsRecord &r=native_legacy_copy_mapattrs[copy?(unsigned)frame-1:slot];
+        __atomic_store_n(&r.ready,0U,__ATOMIC_RELEASE);
+        if(!phase) {
+            r.frame=frame;r.target=target;
+            for(unsigned map=0;map<3;++map){r.base[map]=base[map];r.length[map]=length[map];}
+        }
+        for(unsigned map=0;map<3;++map)for(unsigned i=0;i<3;++i) {
+            volatile CopyMapattrsPoint &p=r.points[phase?1:0][map][i];const CopyMapattrsPoint &s=points[map][i];
+            p.va=s.va;p.par=s.par;p.pa=s.pa;p.state=s.state;p.attr=s.attr;
+            if(!phase) {
+                volatile CopyMapattrsPoint &after=r.points[1][map][i];
+                after.va=after.par=after.pa=0;after.state=MapattrsMissing;after.attr=0;
+            }
+        }
+        __atomic_store_n(&r.ready,phase+1,__ATOMIC_RELEASE);
+    }
+    if(phase) {char line[48]={};copyMapattrsLine(recent,line);memcpy(boot_progress_ext[10],line,sizeof(line));}
+}
 // The copy's time by destination mapping (NativeLegacyDisplay: 0 device, 1 write-combined with sheng-fb-wc): count, sum and maximum in
 // counter ticks. With sheng-fb-wc set, banner rows 8 (device) and 9 (write-combined) show them in milliseconds, so one boot with
-// sheng-fb-wc=2 (the two mappings alternate) compares them under the same frames.
+// sheng-fb-wc=2 (the two mappings alternate) compares adjacent frames in the same boot.
 volatile uint64_t native_legacy_copy_by_mapping[2][3];
 void native_legacy_copy_mapping_observed(unsigned mapping,uint64_t ticks) {
     if(mapping>1)return;
