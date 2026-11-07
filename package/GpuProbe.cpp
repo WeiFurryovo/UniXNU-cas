@@ -258,6 +258,11 @@ struct NativeAdrenoAskerRecord {char name[20]; uint32_t reads;};
 extern struct NativeAdrenoAskerRecord native_adreno_metal_askers[12];
 struct NativeAdrenoClientRecord {char name[20]; uint32_t opens, refused, closes, slot, peak_mib, last_refusal;};
 extern struct NativeAdrenoClientRecord native_adreno_client_log[16];
+// The last text line (the plugin's failure reason) each process other than the render server streamed (NativeAdrenoPublish.cpp).
+struct NativeAdrenoClientText {char name[20]; char text[64];};
+extern struct NativeAdrenoClientText native_adreno_client_text[8];
+// BootProgressMin.c's extension rows; rows 8-10 are free unless sheng-fb-b3a8-stats=1 claims them.
+extern char boot_progress_ext[11][48];
 // The PRES row: the GPU addon's install and extensions mount (patches/xnu/zzy-native-gpu-addon-mount.patch, kern_exec.c), the
 // display hand-off (drivers/GopFramebuffer@33e941a NativeGOPPresenter.cpp) and the display's CPU copies and GPU fallbacks
 // (LegacyDisplayProbe.cpp).
@@ -1338,6 +1343,59 @@ void metalRow() {
     snprintf(line, sizeof line, "METAL ok a%u c%u k%u m%x f%u", askers, granted, total, newest, native_adreno_mount_fail[3]);
     putRow(kRowMetal, line);
 }
+// cas-gpu-clients=1: banner rows 8-10 cycle, one page every 2 s, through who holds a Metal connection, so a short video names the
+// process behind a blank widget (WidgetRenderer refused, never opened, or reporting a failure). Each page starts with its number:
+//   P0/P1 the client records, three a row: <name, 8 chars> <opens>/<refused>/<closes> (r and the last refusal kept apart below);
+//   P2 the last mount failure (kind 1 no VM, 2 VM refused, 3 no queue range; its IOReturn, count) and the processes that read
+//      MetalPluginName; P3.. one per streamed failure text: the process, then the 64-byte line over two rows.
+void putExt(unsigned row, const char *text) {
+    char *out = boot_progress_ext[row];
+    size_t i = 0;
+    for (; i + 1 < 48 && text[i]; ++i) out[i] = text[i];
+    for (; i < 48; ++i) out[i] = 0;
+}
+void clientsPage() {
+    static unsigned page;
+    unsigned texts = 0;
+    for (const auto &t : native_adreno_client_text) if (t.name[0]) ++texts;
+    const unsigned pages = 3 + texts;
+    const unsigned at = page++ % pages;
+    char row[3][48] = {};
+    if (at < 2) {
+        for (unsigned line = 0; line < 3; ++line) {
+            size_t used = snprintf(row[line], 48, "P%u", at);
+            for (unsigned k = 0; k < 3; ++k) {
+                const unsigned i = at * 9 + line * 3 + k;
+                if (i >= 16 || !native_adreno_client_log[i].name[0]) break;
+                const auto &c = native_adreno_client_log[i];
+                used += snprintf(row[line] + used, 48 - used, " %.8s %u/%u/%u", c.name, c.opens, c.refused, c.closes);
+                if (used >= 47) break;
+            }
+        }
+    } else if (at == 2) {
+        snprintf(row[0], 48, "P2 mf k%u st%x hi%x n%u", native_adreno_mount_fail[0], native_adreno_mount_fail[1],
+                 native_adreno_mount_fail[2], native_adreno_mount_fail[3]);
+        for (unsigned line = 1; line < 3; ++line) {
+            size_t used = 0;
+            for (unsigned k = 0; k < 6; ++k) {
+                const auto &a = native_adreno_metal_askers[(line - 1) * 6 + k];
+                if (!a.name[0]) break;
+                used += snprintf(row[line] + used, 48 - used, "%.7s ", a.name);
+                if (used >= 47) break;
+            }
+        }
+    } else {
+        unsigned seen = 0;
+        for (const auto &t : native_adreno_client_text) {
+            if (!t.name[0] || seen++ != at - 3) continue;
+            snprintf(row[0], 48, "P%u %.19s", at, t.name);
+            snprintf(row[1], 48, "%.47s", t.text);
+            snprintf(row[2], 48, "%.17s", strnlen(t.text, 64) > 47 ? t.text + 47 : "");
+            break;
+        }
+    }
+    for (unsigned line = 0; line < 3; ++line) putExt(8 + line, row[line]);
+}
 void presRow() {
     char line[48];
     snprintf(line, sizeof line, "PRES A%d/%d n%d/%d/%d o%llu d%llu c%llu f%u", native_gpu_addon_stage, native_gpu_addon_status,
@@ -1430,6 +1488,9 @@ bool metal() {
         if (gRows12) {
             if (gMetal) metalRow();
             presRow();
+            static int clients = -1;
+            if (clients < 0) {unsigned v = 0; PE_parse_boot_argn("cas-gpu-clients", &v, sizeof v); clients = v == 1;}
+            if (clients && gMetal) clientsPage();
         }
         IOSleep(2000);
     }
