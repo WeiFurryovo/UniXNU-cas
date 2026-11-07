@@ -276,8 +276,9 @@ volatile uint64_t native_legacy_b3a8_frame[20];
 void native_legacy_b3a8_observed(const uint32_t *s) {
     if(!s)return;
     for(unsigned i=0;i<20;++i)native_legacy_b3a8_frame[i]=s[i];
-    // Row 8: the ten-bit range names the encoding (0..1023 full, 64..940 video). Row 9: what the scanout received and the
-    // means, where a lifted black shows as a high red mean with very few dark pixels. Row 10: plane 1 as read.
+    // Row 8: the ten-bit range (extended range: 384 black, 894 white; gpu-011's black boot frame read 384 everywhere). Row
+    // 9: the eight-bit means the scanout received and the dark pixel count. Row 10: plane 1 as read. Refreshed every 32nd
+    // decoded frame, so the rows end up describing the settled desktop.
     snprintf(boot_progress_ext[8],48,"b3a8 in %u/%u %u/%u %u/%u",
         (unsigned)s[0],(unsigned)s[1],(unsigned)s[2],(unsigned)s[3],(unsigned)s[4],(unsigned)s[5]);
     snprintf(boot_progress_ext[9],48,"b3a8 mn %u/%u/%u dk %u",
