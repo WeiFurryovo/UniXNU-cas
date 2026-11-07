@@ -270,6 +270,12 @@ void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes) {
     native_legacy_copy_n=native_legacy_copy_n+1;native_legacy_copy_last=ticks;native_legacy_copy_sum=native_legacy_copy_sum+ticks;
     if(ticks>native_legacy_copy_max)native_legacy_copy_max=ticks;
 }
+static uint64_t copyCounterHz(void) {uint64_t hz;__asm__ volatile("mrs %0, cntfrq_el0":"=r"(hz));return hz;}
+static bool copyStageEnabled(void) {
+    static int enabled=-1;
+    if(enabled<0){unsigned value=0;PE_parse_boot_argn("sheng-fb-stage",&value,sizeof value);enabled=(value==1);}
+    return enabled!=0;
+}
 // sheng-fb-mapattrs: query a live kernel translation without reading pixels or changing mappings. Preserve PAR and IRQ state;
 // the caller samples adjacent frame pairs before/after the timed copy while all three maps are still alive.
 static uint64_t copyMapattrsPar(uintptr_t address) {
@@ -363,7 +369,7 @@ void native_legacy_copy_mapattrs_observed(uint64_t frame,unsigned phase,unsigned
         }
         __atomic_store_n(&r.ready,phase+1,__ATOMIC_RELEASE);
     }
-    if(phase) {char line[48]={};copyMapattrsLine(recent,line);memcpy(boot_progress_ext[10],line,sizeof(line));}
+    if(phase && !copyStageEnabled()) {char line[48]={};copyMapattrsLine(recent,line);memcpy(boot_progress_ext[10],line,sizeof(line));}
 }
 // The copy's time by destination mapping (NativeLegacyDisplay: 0 device, 1 write-combined with sheng-fb-wc): count, sum and maximum in
 // counter ticks. With sheng-fb-wc set, banner rows 8 (device) and 9 (write-combined) show them in milliseconds, so one boot with
@@ -373,11 +379,11 @@ void native_legacy_copy_mapping_observed(unsigned mapping,uint64_t ticks) {
     if(mapping>1)return;
     volatile uint64_t *m=native_legacy_copy_by_mapping[mapping];
     m[0]=m[0]+1;m[1]=m[1]+ticks;if(ticks>m[2])m[2]=ticks;
+    if(copyStageEnabled())return;
     static int show=-1;
     if(show<0){unsigned v=0;PE_parse_boot_argn("sheng-fb-wc",&v,sizeof v);show=(v==1 || v==2);}
     if(!show)return;
-    uint64_t hz;__asm__ volatile("mrs %0, cntfrq_el0":"=r"(hz));
-    const uint64_t perMs=hz/1000?hz/1000:1;
+    const uint64_t hz=copyCounterHz(),perMs=hz/1000?hz/1000:1;
     char line[48];
     snprintf(line,sizeof line,"COPY %s n%llu last%llu mean%llu max%llu ms",mapping?"wc ":"dev",(unsigned long long)m[0],
         (unsigned long long)(ticks/perMs),(unsigned long long)(m[1]/m[0]/perMs),(unsigned long long)(m[2]/perMs));
@@ -389,6 +395,7 @@ volatile uint64_t native_legacy_b3a8_frame[20];
 void native_legacy_b3a8_observed(const uint32_t *s) {
     if(!s)return;
     for(unsigned i=0;i<20;++i)native_legacy_b3a8_frame[i]=s[i];
+    if(copyStageEnabled())return;
     // Row 8: the ten-bit range (extended range: 384 black, 894 white; gpu-011's black boot frame read 384 everywhere). Row
     // 9: the eight-bit means the scanout received and the dark pixel count. Row 10: plane 1 as read. Refreshed every 32nd
     // decoded frame, so the rows end up describing the settled desktop.
@@ -398,6 +405,102 @@ void native_legacy_b3a8_observed(const uint32_t *s) {
         s[19]?(unsigned)(s[16]/s[19]):0,s[19]?(unsigned)(s[17]/s[19]):0,s[19]?(unsigned)(s[18]/s[19]):0,(unsigned)s[15]);
     snprintf(boot_progress_ext[10],48,"b3a8 a %u/%u nz %u m%u",
         (unsigned)s[12],(unsigned)s[13],(unsigned)s[14],(unsigned)s[6]);
+}
+// sheng-fb-stage owns rows 8-10; only successful staged samples query live POST attributes.
+// The caller has stopped all copy timers and completed the destination barrier, but has not unmapped the source.
+enum {CopyStageDirect,CopyStageOK,CopyStageAllocation,CopyStageBounds,CopyStageDiff,CopyStageFormat,CopyStageError};
+struct CopyStageStats {
+    uint64_t frame;unsigned target,status,failure;
+    uint64_t directCount,directLast,directSum,directMax,stagedCount;
+    uint64_t last[3],sum[3],maximum[3]; // source read, decode/store, total: counter ticks, never direct-copy ticks
+    uint64_t skipped,fallbacks,errors,statusCount[7];
+};
+struct CopyStageSample {
+    uint64_t frame,ticks[3];unsigned target,ready;
+    uintptr_t base[3];uint64_t length[3];
+    CopyMapattrsPoint points[3][3]; // source, private staging buffer, actual destination
+};
+volatile CopyStageStats native_legacy_copy_stage_stats;
+volatile CopyStageSample native_legacy_copy_stage_sample;
+// Fixed-width overflow markers keep the banner honest without limiting the full-width debugger counters.
+static void copyStageNumber(uint64_t value,unsigned digits,char *out) {
+    uint64_t limit=1;for(unsigned i=0;i<digits;++i)limit*=10;
+    if(value>=limit){memset(out,'#',digits);out[digits]=0;}
+    else snprintf(out,digits+1,"%llu",(unsigned long long)value);
+}
+static void copyStageMs(uint64_t ticks,uint32_t hz,char out[5]) {
+    if(!hz){memcpy(out,"????",5);return;}
+    const uint64_t seconds=ticks/hz;
+    if(seconds>=10){memcpy(out,"####",5);return;}
+    // CNTFRQ is 32 bits; the remainder multiplication cannot overflow, even for very large tick counts.
+    copyStageNumber(seconds*1000+(ticks%hz)*1000/hz,4,out);
+}
+static void copyStageRow(unsigned row,const char *format,...) __attribute__((format(printf,2,3)));
+static void copyStageRow(unsigned row,const char *format,...) {
+    char line[48]={};va_list arguments;va_start(arguments,format);
+    const int n=vsnprintf(line,sizeof line,format,arguments);va_end(arguments);
+    if(n<0 || n>=(int)sizeof line) {
+        memset(line,0,sizeof line);memcpy(line,"PHASE format overflow",sizeof("PHASE format overflow"));
+    }
+    memcpy(boot_progress_ext[row],line,sizeof line);
+}
+static void copyStageRows(void) {
+    const volatile CopyStageStats &s=native_legacy_copy_stage_stats;
+    const volatile CopyStageSample &sample=native_legacy_copy_stage_sample;
+    const uint32_t hz=(uint32_t)copyCounterHz();
+    char direct[6],count[6],skipped[4],fallbacks[4],errors[4];
+    copyStageNumber(s.directCount,5,direct);copyStageNumber(s.stagedCount,5,count);
+    copyStageNumber(s.skipped,3,skipped);copyStageNumber(s.fallbacks,3,fallbacks);copyStageNumber(s.errors,3,errors);
+    if(sample.ready) {
+        char frame[7],last[2][5],mean[3][5],attrs[3][3];
+        copyStageNumber(sample.frame,6,frame);
+        for(unsigned i=0;i<2;++i)copyStageMs(sample.ticks[i],hz,last[i]);
+        for(unsigned i=0;i<3;++i) {
+            copyStageMs(s.sum[i]/s.stagedCount,hz,mean[i]);copyMapattrsText(sample.points[i],attrs[i]);
+        }
+        // Keep the retained timing frame and POST frame together; a direct/failing call must not relabel old attributes.
+        copyStageRow(8,"PHASE f%s %s R%s D%s ms",frame,sample.target?"wc":"dev",last[0],last[1]);
+        copyStageRow(9,"MEAN R%s D%s T%sms n%s d%s",mean[0],mean[1],mean[2],count,direct);
+        // n/d: staged/direct successes; s/!: current status/retained failure; k/b/e: skips/fallbacks/errors.
+        copyStageRow(10,"POST f%s S%s B%s T%s s%u !%u k%s b%s e%s",frame,attrs[0],attrs[1],attrs[2],
+            s.status,s.failure,skipped,fallbacks,errors);
+    } else {
+        copyStageRow(8,"PHASE waiting");
+        copyStageRow(9,"MEAN waiting n%s d%s",count,direct);
+        copyStageRow(10,"POST none s%u !%u k%s b%s e%s",s.status,s.failure,skipped,fallbacks,errors);
+    }
+}
+extern "C" void native_legacy_stage_observed(uint64_t frame,unsigned target,unsigned status,
+    uint64_t readTicks,uint64_t decodeTicks,uint64_t totalTicks,uintptr_t source,uint64_t sourceBytes,
+    uintptr_t staging,uint64_t stagingBytes,uintptr_t targetVA,uint64_t targetBytes) {
+    if(!copyStageEnabled() || target>1 || status>CopyStageError)return;
+    volatile CopyStageStats &s=native_legacy_copy_stage_stats;
+    s.frame=frame;s.target=target;s.status=status;s.statusCount[status]=s.statusCount[status]+1;
+    if(status>=CopyStageAllocation)s.failure=status;
+    if(status==CopyStageError)s.errors=s.errors+1;
+    else if(status!=CopyStageOK) {
+        s.directCount=s.directCount+1;s.directLast=totalTicks;s.directSum=s.directSum+totalTicks;
+        if(totalTicks>s.directMax)s.directMax=totalTicks;
+        if(status==CopyStageAllocation || status==CopyStageBounds)s.fallbacks=s.fallbacks+1;
+        if(status==CopyStageDiff || status==CopyStageFormat)s.skipped=s.skipped+1;
+    } else {
+        const uint64_t ticks[3]={readTicks,decodeTicks,totalTicks};
+        s.stagedCount=s.stagedCount+1;
+        for(unsigned i=0;i<3;++i){s.last[i]=ticks[i];s.sum[i]=s.sum[i]+ticks[i];if(ticks[i]>s.maximum[i])s.maximum[i]=ticks[i];}
+        const uintptr_t base[3]={source,staging,targetVA};const uint64_t length[3]={sourceBytes,stagingBytes,targetBytes};
+        volatile CopyStageSample &sample=native_legacy_copy_stage_sample;
+        __atomic_store_n(&sample.ready,0U,__ATOMIC_RELEASE);sample.frame=frame;sample.target=target;
+        for(unsigned map=0;map<3;++map) {
+            sample.ticks[map]=ticks[map];sample.base[map]=base[map];sample.length[map]=length[map];
+            CopyMapattrsPoint points[3];copyMapattrsSample(base[map],length[map],points);
+            for(unsigned i=0;i<3;++i) {
+                volatile CopyMapattrsPoint &p=sample.points[map][i];const CopyMapattrsPoint &v=points[i];
+                p.va=v.va;p.par=v.par;p.pa=v.pa;p.state=v.state;p.attr=v.attr;
+            }
+        }
+        __atomic_store_n(&sample.ready,1U,__ATOMIC_RELEASE);
+    }
+    copyStageRows();
 }
 __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status,const void *request,uint64_t bytes) {
     native_legacy_transfer_calls=native_legacy_transfer_calls+1;

@@ -18,6 +18,7 @@ preamble = r'''
 char boot_progress_ext[11][48];
 static unsigned queries,sourceAttr=255,deviceAttr=12,wcAttr=68;
 static bool failWc;
+static bool copyStageEnabled(void) {return false;}
 static uint64_t copyMapattrsPar(uintptr_t va) {
     ++queries;
     const unsigned map=va<0x2000?0:va<0x3000?1:2;
