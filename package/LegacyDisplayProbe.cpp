@@ -247,10 +247,17 @@ void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const 
     native_legacy_swap_validation_calls=native_legacy_swap_validation_calls+1;
     native_legacy_swap_validation_result=accepted;native_legacy_swap_validation_reason=reason;
     if(accepted && native_legacy_swap_accepted_count==1)displayStage("DISPLAY first swap accepted");
-    if(!accepted && native_legacy_swap_rejected_count<=4)
-        displayStage("DISPLAY swap rejected reason=%u surface %llux%llu fmt=%08x stride=%llu",reason,
-          (unsigned long long)native_legacy_rej_surface[0],(unsigned long long)native_legacy_rej_surface[1],
-          (unsigned)native_legacy_rej_surface[2],(unsigned long long)native_legacy_rej_surface[4]);
+    // The panel clips a wide line, so a rejection is three short lines: the reason and size, then the format and plane
+    // count, then stride, allocation and descriptor bytes, which together name the failing surface contract.
+    if(!accepted && native_legacy_swap_rejected_count<=4) {
+        displayStage("DISPLAY rej reason=%u surface %llux%llu",reason,
+          (unsigned long long)native_legacy_rej_surface[0],(unsigned long long)native_legacy_rej_surface[1]);
+        displayStage("DISPLAY rej fmt=%08x planes=%llu",(unsigned)native_legacy_rej_surface[2],
+          (unsigned long long)native_legacy_rej_surface[3]);
+        displayStage("DISPLAY rej stride=%llu alloc=%llu bytes=%llu",
+          (unsigned long long)native_legacy_rej_surface[4],(unsigned long long)native_legacy_rej_surface[5],
+          (unsigned long long)native_legacy_rej_surface[6]);
+    }
     native_legacy_swap_request=(uintptr_t)request;native_legacy_swap_surface=(uintptr_t)surface;
     native_legacy_swap_validation_checkpoint(accepted,reason,request,surface);
 }
