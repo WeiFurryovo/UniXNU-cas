@@ -33,7 +33,7 @@ char native_touch_rows[4][120];
 // cas: what the controller reported (UmiFtsStartup.h, UmiFtsIdentity.h) and the board-boost outcome, for the panel.
 volatile uint32_t umi_fts_seen_chip,umi_fts_seen_fw,umi_fts_seen_svn,umi_fts_seen_config,cas_fts_boost_flags;
 uint8_t cas_fts_identity[8];volatile uint32_t cas_fts_identity_flags;
-extern char boot_progress_ext[8][48];
+extern char boot_progress_ext[11][48];
 extern volatile uint32_t native_hid_stage,native_hid_resource_found,native_hid_input_events[8],native_touch_edge_stats[4];
 extern volatile int native_hid_load_status,native_hid_matching_load_status,native_hid_input_results[8];
 }

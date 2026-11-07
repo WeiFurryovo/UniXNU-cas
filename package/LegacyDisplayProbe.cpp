@@ -55,6 +55,8 @@ static bool publishOrMatchWord(IORegistryEntry *entry,const char *key,uint32_t v
     bool result=data && entry->setProperty(key,data);OSSafeReleaseNULL(data);added=result;return result;
 }
 extern "C" {
+// The banner thread in BootProgressMin.c repaints these rows every 500 ms; rows 0-7 belong to the other probes.
+extern char boot_progress_ext[11][48];
 volatile uint32_t native_legacy_stage;
 volatile int native_legacy_meta_status=-1;
 volatile uint32_t native_legacy_init_result,native_legacy_start_result,native_legacy_probe_match;
@@ -267,6 +269,21 @@ void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes) {
     native_legacy_copy_bytes_last=bytes;native_legacy_copy_bytes_sum=native_legacy_copy_bytes_sum+bytes;
     native_legacy_copy_n=native_legacy_copy_n+1;native_legacy_copy_last=ticks;native_legacy_copy_sum=native_legacy_copy_sum+ticks;
     if(ticks>native_legacy_copy_max)native_legacy_copy_max=ticks;
+}
+volatile uint64_t native_legacy_b3a8_frame[20];
+// s: the twenty words described in NativeLegacyRequest.h, as decoded from one frame. The banner thread repaints the
+// extension rows every 500 ms, so the three lines go there: a displayStage line would be overwritten by the next frame.
+void native_legacy_b3a8_observed(const uint32_t *s) {
+    if(!s)return;
+    for(unsigned i=0;i<20;++i)native_legacy_b3a8_frame[i]=s[i];
+    // Row 8: the ten-bit range names the encoding (0..1023 full, 64..940 video). Row 9: what the scanout received and the
+    // means, where a lifted black shows as a high red mean with very few dark pixels. Row 10: plane 1 as read.
+    snprintf(boot_progress_ext[8],48,"b3a8 in %u/%u %u/%u %u/%u",
+        (unsigned)s[0],(unsigned)s[1],(unsigned)s[2],(unsigned)s[3],(unsigned)s[4],(unsigned)s[5]);
+    snprintf(boot_progress_ext[9],48,"b3a8 mn %u/%u/%u dk %u",
+        s[19]?(unsigned)(s[16]/s[19]):0,s[19]?(unsigned)(s[17]/s[19]):0,s[19]?(unsigned)(s[18]/s[19]):0,(unsigned)s[15]);
+    snprintf(boot_progress_ext[10],48,"b3a8 a %u/%u nz %u m%u",
+        (unsigned)s[12],(unsigned)s[13],(unsigned)s[14],(unsigned)s[6]);
 }
 __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status,const void *request,uint64_t bytes) {
     native_legacy_transfer_calls=native_legacy_transfer_calls+1;

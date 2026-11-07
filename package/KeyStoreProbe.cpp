@@ -24,7 +24,7 @@ void native_keyevents_open_refused(void) {
 // sheng-aks=1: the owned AppleKeyStore answers the state queries (no passcode, nothing locked); counters feed the diagnostic
 // page's extension rows (slots 0-1): opens/calls, then selector:count per selector seen ('e' = the last answer was an error).
 // The rows belong to the boot-progress observer (BootProgressMin.c), which defines them.
-extern char boot_progress_ext[8][48];
+extern char boot_progress_ext[11][48];
 volatile uint32_t native_aks_opens, native_aks_calls;
 static volatile uint32_t aks_count[96];
 static volatile int32_t aks_rc[96];

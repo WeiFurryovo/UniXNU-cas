@@ -771,7 +771,7 @@ boot_progress_pulse_anchor(uintptr_t base, uint64_t bytes, unsigned width, unsig
 
 /* Extra panel rows: 0-1 the key store (KeyStoreProbe.cpp), 2-7 the touch driver (touch/UmiFtsTouch.cpp), 2-3 replaced by
  * the SMP rows under sheng-smp. Drawn only by the banner below. */
-char boot_progress_ext[8][48];
+char boot_progress_ext[11][48];
 
 /* cas-banner=1: once the display owns the scan-out buffer the panel above is gone, so a thread repaints the non-empty
  * extension rows over the bottom of the frame every 500 ms. The next copied frame overwrites them; this is a bring-up
@@ -874,7 +874,7 @@ bp_banner_thread(void *argument, int result)
 
 	(void) result;
 	for (;;) {
-		unsigned slot, column, row = g_screen.rows - 9u;
+		unsigned slot, column, row = g_screen.rows - 12u;
 
 		if (!draw) {
 			/* No banner: the thread only polls the CPU frequency vote, which nothing else drives. */
@@ -919,7 +919,7 @@ bp_banner_thread(void *argument, int result)
 				boot_progress_ext[7][slot] = native_cpufreq_short[slot];
 			}
 		}
-		for (slot = 0; slot < 8; slot++, row++) {
+		for (slot = 0; slot < 11; slot++, row++) {
 			const char *text = boot_progress_ext[slot];
 			unsigned ended = 0;
 
@@ -952,8 +952,9 @@ bp_banner_start(void)
 	if (started) {
 		return;
 	}
+	/* Eleven extension rows are painted from rows - 12, so the banner needs that many rows plus the title and log above. */
 	enabled = PE_parse_boot_argn("cas-banner", &banner, sizeof(banner)) && banner == 1 && g_screen.bound &&
-	    g_screen.rows >= 10;
+	    g_screen.rows >= 13;
 	if (!enabled && !(PE_parse_boot_argn("sheng-cpufreq", &cpufreq, sizeof(cpufreq)) && cpufreq != 0)) {
 		return;
 	}
