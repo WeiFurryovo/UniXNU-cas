@@ -815,8 +815,8 @@ struct bp_named {
 	char name[BP_TRACE_KEY + 1];
 	volatile uint32_t ready, count, last;
 };
-static struct bp_named bp_xpc_exits[BP_TRACE_NAMES], bp_exec_fails[BP_TRACE_NAMES];
-static volatile uint32_t bp_xpc_used, bp_fail_used, bp_trace_dropped;
+static struct bp_named bp_xpc_exits[BP_TRACE_NAMES], bp_exec_fails[BP_TRACE_NAMES], bp_appex_runs[BP_TRACE_NAMES];
+static volatile uint32_t bp_xpc_used, bp_fail_used, bp_appex_used, bp_trace_dropped;
 static volatile uint32_t bp_xpc_started, bp_xpc_handed, bp_xpc_exited, bp_xpc_unknown;
 static struct {
 	volatile int pid;
@@ -889,6 +889,22 @@ bp_trace_key(char *key, const char *text, const char *end, int tail)
 }
 
 static int
+bp_trace_has(const char *text, const char *end, const char *needle)
+{
+	unsigned length = 0;
+
+	while (needle[length]) {
+		length++;
+	}
+	for (; end - text >= (long) length; text++) {
+		if (!__builtin_memcmp(text, needle, length)) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int
 bp_xpc_take(int pid, char *label)
 {
 	unsigned i;
@@ -922,6 +938,12 @@ cas_exec_trace(int pid, const char *path, const char *argv, const char *argv_end
 	for (end = path; end - path < 1024 && *end; end++) {
 	}
 	for (base = end; base > path && base[-1] != '/'; base--) {
+	}
+	/* Extensions (widgets among them) and chronod, which asks the widget extensions for their timelines: every successful exec,
+	 * by path tail, so a blank widget tells apart an extension that never started from one that did. */
+	if (!error && (bp_trace_has(path, end, ".appex/") || (end - base == 7 && !__builtin_memcmp(base, "chronod", 7)))) {
+		bp_trace_key(key, path, end, 1);
+		bp_named_record(bp_appex_runs, &bp_appex_used, key, (uint32_t) pid);
 	}
 	/* A pid that was xpcproxy and execs successfully has handed over to its service. A failed exec leaves the label for the
 	 * exit that usually follows. */
@@ -1121,24 +1143,34 @@ bp_banner_fb8(void)
 }
 
 /* cas-exits=2 takes rows 8-10 the same way. First "XPC s<xpcproxy started> h<handed over to its service> x<exited as
- * xpcproxy> ?<exits of a pid not traced> +<names past the tables>", then X<rank> n<exits> w<last wait status> and the label of
- * each job whose xpcproxy exited, then E<rank> n<failures> e<last errno> and the tail of each path an exec failed for. */
+ * xpcproxy> ?<exits of a pid not traced> +<names past the tables>", then A<rank> n<execs> p<last pid> and the path tail of each
+ * extension or chronod that started, then X<rank> n<exits> w<last wait status> and the label of each job whose xpcproxy exited,
+ * then E<rank> n<failures> e<last errno> and the tail of each path an exec failed for. */
 static void
 bp_banner_xpc(void)
 {
+	static const struct {
+		struct bp_named *table;
+		volatile uint32_t *used;
+		const char *format;
+	} lists[3] = {
+		{bp_appex_runs, &bp_appex_used, "A%u n%u p%u %s"},
+		{bp_xpc_exits, &bp_xpc_used, "X%u n%u w%x %s"},
+		{bp_exec_fails, &bp_fail_used, "E%u n%u e%u %s"},
+	};
 	static unsigned tick;
-	unsigned xpc = __atomic_load_n(&bp_xpc_used, __ATOMIC_ACQUIRE), fail = __atomic_load_n(&bp_fail_used, __ATOMIC_ACQUIRE);
-	unsigned count, pages, page, row;
+	unsigned sizes[3], count = 1, pages, page, row, l;
 
-	xpc = xpc > BP_TRACE_NAMES ? BP_TRACE_NAMES : xpc;
-	fail = fail > BP_TRACE_NAMES ? BP_TRACE_NAMES : fail;
-	count = 1 + xpc + fail;
+	for (l = 0; l < 3; l++) {
+		sizes[l] = __atomic_load_n(lists[l].used, __ATOMIC_ACQUIRE);
+		sizes[l] = sizes[l] > BP_TRACE_NAMES ? BP_TRACE_NAMES : sizes[l];
+		count += sizes[l];
+	}
 	pages = (count + 2) / 3;
 	page = tick++ / 4 % pages;
 	for (row = 0; row < 3; row++) {
 		unsigned item = page * 3 + row;
 		char *text = boot_progress_ext[8 + row];
-		struct bp_named *entry;
 
 		text[0] = 0;
 		if (item == 0) {
@@ -1146,18 +1178,13 @@ bp_banner_xpc(void)
 			    bp_trace_dropped);
 			continue;
 		}
-		if (item <= xpc) {
-			entry = &bp_xpc_exits[item - 1];
-			if (__atomic_load_n(&entry->ready, __ATOMIC_ACQUIRE)) {
-				snprintf(text, 48, "X%u n%u w%x %s", item - 1, entry->count, entry->last, entry->name);
-			}
-			continue;
+		for (item--, l = 0; l < 3 && item >= sizes[l]; l++) {
+			item -= sizes[l];
 		}
-		if (item < count) {
-			entry = &bp_exec_fails[item - 1 - xpc];
-			if (__atomic_load_n(&entry->ready, __ATOMIC_ACQUIRE)) {
-				snprintf(text, 48, "E%u n%u e%u %s", item - 1 - xpc, entry->count, entry->last, entry->name);
-			}
+		if (l < 3 && __atomic_load_n(&lists[l].table[item].ready, __ATOMIC_ACQUIRE)) {
+			const struct bp_named *entry = &lists[l].table[item];
+
+			snprintf(text, 48, lists[l].format, item, entry->count, entry->last, entry->name);
 		}
 	}
 }
