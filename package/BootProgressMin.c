@@ -710,11 +710,79 @@ boot_progress_critical_exit(int pid, char *prefix, unsigned long length)
 	bp_refresh();
 }
 
+/* cas-exits=1: every process that exits is counted by name (first 48 names), so the banner can show what keeps dying after
+ * the console is gone: exits, abnormal exits (a signal in the wait status or an exit reason), and the last wait status, exit
+ * reason namespace and code. Slots are claimed atomically and published by their ready flag; two racing first exits of
+ * one name can take two slots, which only splits that name's counts. */
+#define BP_EXIT_NAMES 48
+static struct {
+	char name[16];
+	volatile uint32_t ready, exits, abnormal, status, namespace_id;
+	volatile uint64_t code;
+} bp_exits[BP_EXIT_NAMES];
+static volatile uint32_t bp_exit_used, bp_exit_dropped;
+
+static int
+bp_exit_same(const char *a, const char *b)
+{
+	unsigned i;
+
+	for (i = 0; i < 16; i++) {
+		if (a[i] != b[i]) {
+			return 0;
+		}
+		if (a[i] == 0) {
+			return 1;
+		}
+	}
+	return 1;
+}
+
+static void
+bp_exit_record(const char *name, int rv, unsigned namespace_id, uint64_t code)
+{
+	char key[BP_MAX_COLS + 1];
+	unsigned used, i, slot = BP_EXIT_NAMES;
+
+	bp_copy_probed(key, name, 15);
+	used = __atomic_load_n(&bp_exit_used, __ATOMIC_ACQUIRE);
+	if (used > BP_EXIT_NAMES) {
+		used = BP_EXIT_NAMES;
+	}
+	for (i = 0; i < used; i++) {
+		if (__atomic_load_n(&bp_exits[i].ready, __ATOMIC_ACQUIRE) && bp_exit_same(bp_exits[i].name, key)) {
+			slot = i;
+			break;
+		}
+	}
+	if (slot == BP_EXIT_NAMES) {
+		slot = __atomic_fetch_add(&bp_exit_used, 1, __ATOMIC_ACQ_REL);
+		if (slot >= BP_EXIT_NAMES) {
+			__atomic_fetch_add(&bp_exit_dropped, 1, __ATOMIC_RELAXED);
+			return;
+		}
+		for (i = 0; i < 16; i++) {
+			bp_exits[slot].name[i] = key[i];
+		}
+		bp_exits[slot].name[15] = 0;
+		__atomic_store_n(&bp_exits[slot].ready, 1, __ATOMIC_RELEASE);
+	}
+	__atomic_fetch_add(&bp_exits[slot].exits, 1, __ATOMIC_RELAXED);
+	if ((rv & 0x7f) != 0 || namespace_id != 0) {
+		__atomic_fetch_add(&bp_exits[slot].abnormal, 1, __ATOMIC_RELAXED);
+	}
+	bp_exits[slot].status = (uint32_t) rv;
+	bp_exits[slot].namespace_id = namespace_id;
+	bp_exits[slot].code = code;
+}
+
 void
 boot_progress_exit(int pid, const char *name, int rv, unsigned namespace_id, uint64_t code)
 {
 	char line[BP_MAX_COLS + 1];
 	struct bp_out out;
+
+	bp_exit_record(name, rv, namespace_id, code);
 
 	bp_out_begin(&out, line);
 	bp_out_puts(&out, "EXIT: ");
@@ -874,6 +942,56 @@ bp_banner_fb8(void)
 	    &native_legacy_copy_n ? (unsigned long long) native_legacy_copy_n : 0ull);
 }
 
+/* cas-exits=1 takes rows 8-10: three names a page, a new page every 2 s, names with abnormal exits first. A row is the name's
+ * rank, the name, n<exits> a<abnormal>, w<last wait status> and <namespace>/<code> of the last exit reason (hex). */
+static void
+bp_banner_exits(void)
+{
+	static int enabled = -1;
+	static unsigned tick;
+	unsigned order[BP_EXIT_NAMES], count = 0, used, pass, i, row, pages, page;
+
+	if (enabled < 0) {
+		unsigned value = 0;
+
+		enabled = PE_parse_boot_argn("cas-exits", &value, sizeof(value)) && value == 1;
+	}
+	if (!enabled) {
+		return;
+	}
+	used = __atomic_load_n(&bp_exit_used, __ATOMIC_ACQUIRE);
+	if (used > BP_EXIT_NAMES) {
+		used = BP_EXIT_NAMES;
+	}
+	for (pass = 0; pass < 2; pass++) {
+		for (i = 0; i < used; i++) {
+			if (__atomic_load_n(&bp_exits[i].ready, __ATOMIC_ACQUIRE) && (bp_exits[i].abnormal != 0) == (pass == 0)) {
+				order[count++] = i;
+			}
+		}
+	}
+	if (!count) {
+		return;
+	}
+	pages = (count + 2) / 3;
+	page = tick++ / 4 % pages;
+	for (row = 0; row < 3; row++) {
+		unsigned rank = page * 3 + row;
+
+		if (rank >= count) {
+			boot_progress_ext[8 + row][0] = 0;
+			continue;
+		}
+		i = order[rank];
+		snprintf(boot_progress_ext[8 + row], 48, "%2u %.15s n%u a%u w%x %x/%llx", rank, bp_exits[i].name,
+		    bp_exits[i].exits, bp_exits[i].abnormal, bp_exits[i].status, bp_exits[i].namespace_id,
+		    (unsigned long long) bp_exits[i].code);
+	}
+	if (bp_exit_dropped && page == pages - 1) {
+		snprintf(boot_progress_ext[10], 48, "+%u exits of names past %u", bp_exit_dropped, BP_EXIT_NAMES);
+	}
+}
+
 static void
 bp_banner_clean(unsigned row)
 {
@@ -912,6 +1030,7 @@ bp_banner_thread(void *argument, int result)
 		bp_banner_smp();
 		bp_banner_data();
 		bp_banner_fb8();
+		bp_banner_exits();
 		if (&native_gpu_short && native_gpu_short[0][0]) {
 			static const unsigned gpu_rows[6] = {0, 1, 2, 4, 5, 6};   /* all but the DATA and FREQ rows */
 			unsigned g;
