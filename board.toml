@@ -96,15 +96,19 @@ panic_screen = true
 # cas-bt=2 (UniXNU-alioth's ButtonProbe, package/ButtonProbe.cpp): power, volume down (PM8150 PON) and volume up
 # (PM8150 GPIO 6) read over the SPMI arbiter every 50 ms, reads only; each change goes to the HID device's report 2.
 # bt-001: PON APID 13, GPIO APID 25, the power key locks the screen.
-# GPU (off by default; the test arguments of gpu-006): cas-gpu=12 runs the Adreno 650 probe through publication, the self test
-# and the Metal accelerator (package/GpuProbe.cpp); sheng-gpu-addon=1 installs the payload's GPU addon into Data and mounts it
-# over /System/Library/Extensions (the owner trust bundle carries the plugin's and Turnip's CDHashes); sheng-fb-gpu=1 offers
-# each composited frame to the plugin in backboardd, whose GPU copies it into the scanout; sheng-fb-bgra=1 keeps Turnip in
-# system memory with the 8-bit BGRA framebuffer (UniXNU-alioth's set, without its DPU scanout).
+# GPU (on since gpu-021; needs gpu_addon and owner_trust_cache in unixnu.local.toml): cas-gpu=12 runs the Adreno 650 probe
+# through publication, the self test and the Metal accelerator (package/GpuProbe.cpp); sheng-gpu-addon=1 installs the payload's
+# GPU addon into Data and mounts it over /System/Library/Extensions (the owner trust bundle carries the plugin's and Turnip's
+# CDHashes); sheng-fb-gpu=1 offers each composited frame to the plugin in backboardd, whose GPU copies it into the scanout;
+# sheng-fb-bgra=1 keeps Turnip in system memory with the 8-bit BGRA framebuffer (UniXNU-alioth's set, without its DPU scanout).
+# cas-fb-8bit=3 (CaPrefs.c) puts CAEnableDeepFramebuffer=false into mobile's backboardd and global preferences in Data, which
+# this seed lacks: without it backboardd presents 10-bit b3a8, which the GPU hand-off refuses and the CPU converts at ~0.4 s a
+# frame. gpu-020 planted it (FB8 c22, every frame BGRA); gpu-021 had the GPU present 1148 of 1149 frames, none falling back.
+# Once planted it is only checked (c11); cas-fb-8bit=4 writes true back.
 # The diagnostic banner (cas-banner=1, BootProgressMin.c: key store, SMP, Data store, touch and CPU frequency rows over
 # the bottom of the frame) is off now that the home screen is reached; add the argument back to see it. Without it the
 # banner's thread still runs, without drawing, to poll the CPU frequency vote.
-kernel_args = ["-v", "keepsyms=1", "debug=0x14e", "kt_fixed_zones=120", "sheng-pmgr=2", "native-ufs-stream=0xe0", "native-ufs-stream2=0x4e0", "native-ufs-root=1", "-apfs_shared_datavolume", "panic_on_crash_disabled=1", "offline-mobile-graphics-load=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-phase=4", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "offline-legacy-unit-scale=2", "sheng-vsync=60", "offline-key-events=1", "sheng-aks=1", "sheng-disable-watchdogd=1", "sheng-lite=1", "sheng-disable-jobs=com.apple.liveactivitiesd,com.apple.cryptexd,com.apple.routined", "cas-fts=1", "cas-fts-gpi=1", "offline-hid-input=1", "offline-hid-home=1", "sheng-touch-hid=1", "sheng-smp=1", "armcpu-spi-ipi=0", "armcpu-self-ipi=1", "armcpu-diagnostics=1", "sheng-cpufreq=3", "sheng-data-persist=2", "cas-bt=2"]
+kernel_args = ["-v", "keepsyms=1", "debug=0x14e", "kt_fixed_zones=120", "sheng-pmgr=2", "native-ufs-stream=0xe0", "native-ufs-stream2=0x4e0", "native-ufs-root=1", "-apfs_shared_datavolume", "panic_on_crash_disabled=1", "offline-mobile-graphics-load=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-phase=4", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "offline-legacy-unit-scale=2", "sheng-vsync=60", "offline-key-events=1", "sheng-aks=1", "sheng-disable-watchdogd=1", "sheng-lite=1", "sheng-disable-jobs=com.apple.liveactivitiesd,com.apple.cryptexd,com.apple.routined", "cas-fts=1", "cas-fts-gpi=1", "offline-hid-input=1", "offline-hid-home=1", "sheng-touch-hid=1", "sheng-smp=1", "armcpu-spi-ipi=0", "armcpu-self-ipi=1", "armcpu-diagnostics=1", "sheng-cpufreq=3", "sheng-data-persist=2", "cas-bt=2", "cas-gpu=12", "sheng-gpu-addon=1", "sheng-fb-bgra=1", "sheng-fb-gpu=1", "cas-fb-8bit=3"]
 
 [payload.adt]
 chip_id = "8011"
