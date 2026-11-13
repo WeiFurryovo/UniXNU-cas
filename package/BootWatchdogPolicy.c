@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-// From UniXNU-sheng@08cde20edc3254ed6f7df8d0f5384fb887786e8f package/BootWatchdogPolicy.c, unchanged.
+// From UniXNU-sheng@08cde20edc3254ed6f7df8d0f5384fb887786e8f package/BootWatchdogPolicy.c; the one addition is the call to
+// cas_ca_prefs_plant() (CaPrefs.c, cas-fb-8bit), which needs the same moment: Data mounted, nothing running yet.
 // Explicit temporary bring-up policy for an unavailable watchdog backend.
 // Runs after writable scratch Data mounts, before the unchanged launchd exec.
 #include <sys/param.h>
@@ -34,6 +35,7 @@ static const char lite_jobs[]=
  "com.apple.fairplayd.A2,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd";
 static char policy[2048],jobs[200];
 volatile int sheng_watchdog_policy_status=-1;
+extern void cas_ca_prefs_plant(void *process,uint64_t scratch);
 
 // sheng-setup=1 or sheng-data-reset=2 (the install entry's "show Hello" choice): remove Setup's completion flags once, so this boot shows the Hello page.
 // iPadOS writes them again when Setup finishes, so later boots do not show it. Absent files are fine.
@@ -67,6 +69,7 @@ static int append_job(const char **cursor) {
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  proc_t p=process;
  int enabled=0,error=0,fd=-1;int32_t result=0;
+ cas_ca_prefs_plant(process,scratch);   // does nothing without cas-fb-8bit; its failures never stop the boot
  PE_parse_boot_argn("sheng-disable-watchdogd",&enabled,sizeof(enabled));
  if(!PE_parse_boot_argn("sheng-disable-jobs",jobs,sizeof(jobs)))jobs[0]=0;jobs[sizeof(jobs)-1]=0;
  int lite=0;PE_parse_boot_argn("sheng-lite",&lite,sizeof(lite));if(lite!=1)lite=0;

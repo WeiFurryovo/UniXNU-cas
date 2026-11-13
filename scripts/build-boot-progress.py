@@ -82,11 +82,19 @@ while index < len(args):
     index += 1
 policy_command += ['-mgeneral-regs-only', '-Wall', '-Wextra', '-Werror']
 subprocess.run(policy_command, cwd=policy_record['directory'], check=True, timeout=120)
+# cas-fb-8bit (CaPrefs.c with CaPrefsMerge.h beside it) is called from the policy and is the same kind of code: same flags.
+prefs_source = ROOT / 'kits/cas/CaPrefs.c'
+prefs_obj = OUT / 'CaPrefs.o'
+prefs_command = [str(prefs_source) if arg == str(policy_source) else str(prefs_obj) if arg == str(policy_obj) else arg
+                 for arg in policy_command]
+assert prefs_command.count(str(prefs_source)) == 1 and prefs_command.count(str(prefs_obj)) == 1
+subprocess.run(prefs_command, cwd=policy_record['directory'], check=True, timeout=120)
 
-# The archive is force-loaded, so everything the object imports must already be in the kernel. Weak imports (the
-# touch driver's umi_touch_snapshot, linked from the display archive when touch is built) may be absent.
+# The archive is force-loaded, so everything its objects import must already be in the kernel or in the archive itself. Weak
+# imports (the touch driver's umi_touch_snapshot, linked from the display archive when touch is built) may be absent.
 KERNEL = ROOT.parent / 'kernel/kernel.macho'
-undefined = sorted({line.split()[-1] for o in (obj, policy_obj)
+objects = (obj, policy_obj, prefs_obj)
+undefined = sorted({line.split()[-1] for o in objects
                     for line in subprocess.run([NM, '-m', '-u', str(o)], capture_output=True, text=True,
                                                check=True).stdout.splitlines() if line.strip() and ' weak ' not in line})
 provided = {'memset', 'memcpy', 'memmove', '___stack_chk_fail', '___stack_chk_guard', '_physmap_base'}
@@ -94,17 +102,23 @@ if KERNEL.is_file():
     provided |= {line.split()[-1] for line in subprocess.run([NM, '--defined-only', str(KERNEL)], capture_output=True,
                                                                text=True, check=False).stdout.splitlines()
                  if len(line.split()) >= 3}
+own = {line.split()[-1] for o in objects for line in subprocess.run([NM, '--defined-only', str(o)], capture_output=True,
+                                                                     text=True, check=True).stdout.splitlines()
+       if len(line.split()) >= 3}
+undefined = [name for name in undefined if name not in own]
 unexpected = [name for name in undefined if name not in provided]
 if unexpected:
     raise SystemExit('BootProgressMin.o needs symbols this build does not provide: ' + ', '.join(unexpected))
 
 archive = OUT / 'libBootProgress.a'
 archive.unlink(missing_ok=True)
-subprocess.run([AR, 'rcs', str(archive), str(obj), str(policy_obj)], check=True, timeout=30)
+subprocess.run([AR, 'rcs', str(archive), *map(str, objects)], check=True, timeout=30)
 (OUT / 'build-report.json').write_text(json.dumps({
     'source_sha256': hashlib.sha256(SOURCE.read_bytes()).hexdigest(),
     'font_sha256': hashlib.sha256(FONT.read_bytes()).hexdigest(),
     'watchdog_policy_sha256': hashlib.sha256(policy_source.read_bytes()).hexdigest(),
+    'ca_prefs_sha256': hashlib.sha256(prefs_source.read_bytes()).hexdigest(),
+    'ca_prefs_merge_sha256': hashlib.sha256((ROOT / 'kits/cas/CaPrefsMerge.h').read_bytes()).hexdigest(),
     'archive_sha256': hashlib.sha256(archive.read_bytes()).hexdigest(),
     'undefined_symbols': undefined,
 }, indent=2) + '\n')

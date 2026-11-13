@@ -512,7 +512,11 @@ __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status,c
         boot_progress_stage(message);
     }
 }
+// NativeLegacyDisplay offers every frame that is not b3a8 here (and no b3a8 frame), so this counts the 8-bit BGRA frames
+// backboardd presented; the cas-fb-8bit banner row shows it beside the number of copied frames.
+volatile uint64_t native_legacy_bgra_frames;
 bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *memory,uint64_t stride,uint32_t width,uint32_t height) {
+    native_legacy_bgra_frames=native_legacy_bgra_frames+1;
     return gpuHandoffPresenter && native_gop_gpu_offer(gpuHandoffPresenter,display,memory,stride,width,height);
 }
 void native_legacy_gpu_fallback_observed(int status) {

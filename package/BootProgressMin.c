@@ -855,6 +855,25 @@ bp_banner_data(void)
 	    (unsigned) native_data_persist_writes);
 }
 
+/* cas-fb-8bit (CaPrefs.c) takes row 8, which is free unless sheng-fb-wc=2 or the b3a8 statistics are on: the mode, the result
+ * for backboardd's file and for .GlobalPreferences (codes in CaPrefs.c), then the 8-bit BGRA frames out of all copied frames
+ * (LegacyDisplayProbe.cpp). 0 of n means backboardd still presents 10-bit b3a8. */
+extern volatile uint32_t cas_ca_prefs_mode;
+extern volatile uint32_t cas_ca_prefs_status[2];
+extern volatile uint64_t native_legacy_bgra_frames __attribute__((weak_import));
+extern volatile uint64_t native_legacy_copy_n __attribute__((weak_import));
+
+static void
+bp_banner_fb8(void)
+{
+	if (!cas_ca_prefs_mode) {
+		return;
+	}
+	snprintf(boot_progress_ext[8], 48, "FB8 m%u c%x%x bgra %llu/%llu", cas_ca_prefs_mode, cas_ca_prefs_status[0],
+	    cas_ca_prefs_status[1], &native_legacy_bgra_frames ? (unsigned long long) native_legacy_bgra_frames : 0ull,
+	    &native_legacy_copy_n ? (unsigned long long) native_legacy_copy_n : 0ull);
+}
+
 static void
 bp_banner_clean(unsigned row)
 {
@@ -892,6 +911,7 @@ bp_banner_thread(void *argument, int result)
 		}
 		bp_banner_smp();
 		bp_banner_data();
+		bp_banner_fb8();
 		if (&native_gpu_short && native_gpu_short[0][0]) {
 			static const unsigned gpu_rows[6] = {0, 1, 2, 4, 5, 6};   /* all but the DATA and FREQ rows */
 			unsigned g;
