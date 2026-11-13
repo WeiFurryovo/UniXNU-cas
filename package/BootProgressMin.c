@@ -1142,8 +1142,18 @@ bp_banner_fb8(void)
 	    &native_legacy_copy_n ? (unsigned long long) native_legacy_copy_n : 0ull);
 }
 
+/* sheng-staged-apps=1 copies the OS volume's deletable system apps into Data before launchd (zzy-staged-system-apps.patch):
+ * stage (1 copying, 2 copied, 3 copied on an earlier boot, -1 no source, -2 no memory), files, MiB, failures, last error. */
+extern volatile int native_staged_apps_stage __attribute__((weak_import));
+extern volatile int native_staged_apps_files __attribute__((weak_import));
+extern volatile int native_staged_apps_mib __attribute__((weak_import));
+extern volatile int native_staged_apps_failed __attribute__((weak_import));
+extern volatile int native_staged_apps_error __attribute__((weak_import));
+extern volatile int cas_migrate_status __attribute__((weak_import));   /* BootWatchdogPolicy.c, cas-migrate */
+
 /* cas-exits=2 takes rows 8-10 the same way. First "XPC s<xpcproxy started> h<handed over to its service> x<exited as
- * xpcproxy> ?<exits of a pid not traced> +<names past the tables>", then A<rank> n<execs> p<last pid> and the path tail of each
+ * xpcproxy> ?<exits of a pid not traced> +<names past the tables>" (with sheng-staged-apps, "x ? +" give way to "SA<stage>
+ * f<files> <MiB>M x<failures> e<last error> M<cas-migrate status>"), then A<rank> n<execs> p<last pid> and the path tail of each
  * extension or chronod that started, then X<rank> n<exits> w<last wait status> and the label of each job whose xpcproxy exited,
  * then E<rank> n<failures> e<last errno> and the tail of each path an exec failed for. */
 static void
@@ -1174,8 +1184,16 @@ bp_banner_xpc(void)
 
 		text[0] = 0;
 		if (item == 0) {
-			snprintf(text, 48, "XPC s%u h%u x%u ?%u +%u", bp_xpc_started, bp_xpc_handed, bp_xpc_exited, bp_xpc_unknown,
-			    bp_trace_dropped);
+			int stage = &native_staged_apps_stage ? native_staged_apps_stage : 0;
+
+			if (stage) {
+				snprintf(text, 48, "XPC s%u h%u SA%d f%d %dM x%d e%d M%d", bp_xpc_started, bp_xpc_handed, stage,
+				    native_staged_apps_files, native_staged_apps_mib, native_staged_apps_failed, native_staged_apps_error,
+				    &cas_migrate_status ? cas_migrate_status : 0);
+			} else {
+				snprintf(text, 48, "XPC s%u h%u x%u ?%u +%u", bp_xpc_started, bp_xpc_handed, bp_xpc_exited, bp_xpc_unknown,
+				    bp_trace_dropped);
+			}
 			continue;
 		}
 		for (item--, l = 0; l < 3 && item >= sizes[l]; l++) {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // From UniXNU-sheng@08cde20edc3254ed6f7df8d0f5384fb887786e8f package/BootWatchdogPolicy.c; the additions are the call to
-// cas_ca_prefs_plant() (CaPrefs.c, cas-fb-8bit) and cas_clock_floor() (cas-clock), which need the same moment: Data mounted,
-// nothing running yet.
+// cas_ca_prefs_plant() (CaPrefs.c, cas-fb-8bit), cas_clock_floor() (cas-clock) and cas_data_migrate() (cas-migrate), which need
+// the same moment: Data mounted, nothing running yet.
 // Explicit temporary bring-up policy for an unavailable watchdog backend.
 // Runs after writable scratch Data mounts, before the unchanged launchd exec.
 #include <sys/param.h>
@@ -81,11 +81,35 @@ static void cas_clock_floor(void) {
  printf("cas-clock: calendar %lu -> %llu\n",(unsigned long)secs,floor);
 }
 
+// cas-migrate=1: run iPadOS's first-boot data migration once more. The skip-Setup seed records LastSystemVersion in
+// com.apple.migration so that no boot migrates; but the deletable system apps (Weather, Calendar, ... and their widgets) that
+// sheng-staged-apps=1 copies into Data are installed only by that migration (SystemAppMigrator). Moving the file aside makes the
+// next launchd see what a restore leaves: no record, so it migrates and writes the record again. Once per Data volume:
+// /private/var/db/.cas-migrate marks it. Status: 1 moved aside, 2 done on an earlier boot, 3 no record to move, else an errno.
+volatile int cas_migrate_status;
+static void cas_data_migrate(proc_t p,uint64_t scratch) {
+ static const char marker[]="/private/var/db/.cas-migrate";
+ static const char record[]="/private/var/mobile/Library/Preferences/com.apple.migration.plist";
+ static const char aside[]="/private/var/mobile/Library/Preferences/com.apple.migration.plist.cas-old";
+ int enabled=0,error;int32_t result=0;
+ if(!PE_parse_boot_argn("cas-migrate",&enabled,sizeof(enabled)) || enabled!=1)return;
+ if((error=copyout(marker,scratch,sizeof(marker)))){cas_migrate_status=error;return;}
+ struct open_args mark={.path=scratch,.flags=O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,.mode=0644};
+ if((error=open(p,&mark,&result))){cas_migrate_status=error==EEXIST?2:error;return;}
+ {struct close_args cl={.fd=result};(void)sys_close(p,&cl,&result);}
+ if((error=copyout(record,scratch,sizeof(record))) || (error=copyout(aside,scratch+0x200,sizeof(aside)))){cas_migrate_status=error;return;}
+ struct rename_args mv={.from=scratch,.to=scratch+0x200};
+ error=rename(p,&mv,&result);
+ cas_migrate_status=!error?1:error==ENOENT?3:error;
+ printf("cas-migrate: %d\n",cas_migrate_status);
+}
+
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  proc_t p=process;
  int enabled=0,error=0,fd=-1;int32_t result=0;
  cas_ca_prefs_plant(process,scratch);   // does nothing without cas-fb-8bit; its failures never stop the boot
  cas_clock_floor();                     // does nothing without cas-clock
+ cas_data_migrate(p,scratch);           // does nothing without cas-migrate
  PE_parse_boot_argn("sheng-disable-watchdogd",&enabled,sizeof(enabled));
  if(!PE_parse_boot_argn("sheng-disable-jobs",jobs,sizeof(jobs)))jobs[0]=0;jobs[sizeof(jobs)-1]=0;
  int lite=0;PE_parse_boot_argn("sheng-lite",&lite,sizeof(lite));if(lite!=1)lite=0;
