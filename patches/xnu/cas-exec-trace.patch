@@ -1,0 +1,17 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2384,6 +2384,14 @@
+ 	proc_transend(p, 0);
+ 
+ bad_notrans:
++#if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
++	/* cas: cas-exits=2 traces exec outcomes on the boot banner (BootProgressMin.c). */
++	if (imgp->ip_strings) {
++		extern void cas_exec_trace(int, const char *, const char *, const char *, int);
++		cas_exec_trace(proc_getpid(p), imgp->ip_strings + strlen(EXECUTABLE_KEY), imgp->ip_startargv,
++		    imgp->ip_endargv, error);
++	}
++#endif
+ 	if (imgp->ip_strings) {
+ 		execargs_free(imgp);
+ 	}

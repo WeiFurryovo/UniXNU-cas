@@ -721,6 +721,8 @@ static struct {
 	volatile uint64_t code;
 } bp_exits[BP_EXIT_NAMES];
 static volatile uint32_t bp_exit_used, bp_exit_dropped;
+static void bp_xpc_exit(int pid, const char *name, int rv);
+extern int PE_parse_boot_argn(const char *name, void *value, int size);
 
 static int
 bp_exit_same(const char *a, const char *b)
@@ -783,6 +785,7 @@ boot_progress_exit(int pid, const char *name, int rv, unsigned namespace_id, uin
 	struct bp_out out;
 
 	bp_exit_record(name, rv, namespace_id, code);
+	bp_xpc_exit(pid, name, rv);
 
 	bp_out_begin(&out, line);
 	bp_out_puts(&out, "EXIT: ");
@@ -798,6 +801,181 @@ boot_progress_exit(int pid, const char *name, int rv, unsigned namespace_id, uin
 	bp_out_dec(&out, code);
 	bp_copy(g_state.exit_line, line);
 	bp_refresh();
+}
+
+/* cas-exits=2: what launchd's xpcproxy was asked to start whenever it exits instead of becoming that service, and every exec
+ * that failed. cas-exec-trace.patch calls cas_exec_trace() as exec_activate_image() returns, with the path, argv when the image's
+ * strings were extracted (only once a Mach-O is being loaded) and the error. An xpcproxy image's argv[1] is the job's label,
+ * kept by pid until that pid execs again (xpcproxy handing over to the service) or exits under the xpcproxy name. Labels keep
+ * their head (without "com.apple.", shown as "~"), paths their tail; first 40 of each, the rest only counted. */
+#define BP_TRACE_NAMES 40
+#define BP_TRACE_KEY   35
+#define BP_TRACE_PIDS  64
+struct bp_named {
+	char name[BP_TRACE_KEY + 1];
+	volatile uint32_t ready, count, last;
+};
+static struct bp_named bp_xpc_exits[BP_TRACE_NAMES], bp_exec_fails[BP_TRACE_NAMES];
+static volatile uint32_t bp_xpc_used, bp_fail_used, bp_trace_dropped;
+static volatile uint32_t bp_xpc_started, bp_xpc_handed, bp_xpc_exited, bp_xpc_unknown;
+static struct {
+	volatile int pid;
+	char label[BP_TRACE_KEY + 1];
+} bp_xpc_pids[BP_TRACE_PIDS];
+static volatile uint32_t bp_xpc_next;
+
+static unsigned
+bp_exits_mode(void)
+{
+	static volatile int mode = -1;
+	unsigned value = 0;
+
+	if (mode < 0) {
+		mode = PE_parse_boot_argn("cas-exits", &value, sizeof(value)) ? (int) value : 0;
+	}
+	return (unsigned) mode;
+}
+
+static void
+bp_named_record(struct bp_named *table, volatile uint32_t *usedp, const char *key, uint32_t last)
+{
+	unsigned used, i, slot = BP_TRACE_NAMES;
+
+	used = __atomic_load_n(usedp, __ATOMIC_ACQUIRE);
+	if (used > BP_TRACE_NAMES) {
+		used = BP_TRACE_NAMES;
+	}
+	for (i = 0; i < used; i++) {
+		if (__atomic_load_n(&table[i].ready, __ATOMIC_ACQUIRE) && bp_exit_same(table[i].name, key)) {
+			slot = i;
+			break;
+		}
+	}
+	if (slot == BP_TRACE_NAMES) {
+		slot = __atomic_fetch_add(usedp, 1, __ATOMIC_ACQ_REL);
+		if (slot >= BP_TRACE_NAMES) {
+			__atomic_fetch_add(&bp_trace_dropped, 1, __ATOMIC_RELAXED);
+			return;
+		}
+		for (i = 0; i <= BP_TRACE_KEY; i++) {
+			table[slot].name[i] = key[i];
+		}
+		__atomic_store_n(&table[slot].ready, 1, __ATOMIC_RELEASE);
+	}
+	__atomic_fetch_add(&table[slot].count, 1, __ATOMIC_RELAXED);
+	table[slot].last = last;
+}
+
+/* Copies at most BP_TRACE_KEY printable bytes of [text, end) into key: the head, or with tail set the last ones. */
+static void
+bp_trace_key(char *key, const char *text, const char *end, int tail)
+{
+	const char *start = text;
+	unsigned i = 0;
+
+	if (end - text > BP_TRACE_KEY && tail) {
+		start = end - BP_TRACE_KEY;
+	}
+	if (!tail && end - text > 10 && !__builtin_memcmp(text, "com.apple.", 10)) {
+		key[i++] = '~';
+		start = text + 10;
+	}
+	for (; start < end && i < BP_TRACE_KEY; start++) {
+		key[i++] = *start >= 32 && *start <= 126 ? *start : '?';
+	}
+	while (i <= BP_TRACE_KEY) {
+		key[i++] = 0;
+	}
+}
+
+static int
+bp_xpc_take(int pid, char *label)
+{
+	unsigned i;
+
+	for (i = 0; i < BP_TRACE_PIDS; i++) {
+		int expected = pid;
+
+		if (__atomic_load_n(&bp_xpc_pids[i].pid, __ATOMIC_ACQUIRE) == pid) {
+			if (label != NULL) {
+				__builtin_memcpy(label, bp_xpc_pids[i].label, BP_TRACE_KEY + 1);
+			}
+			if (__atomic_compare_exchange_n(&bp_xpc_pids[i].pid, &expected, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+				return 1;
+			}
+		}
+	}
+	return 0;
+}
+
+void cas_exec_trace(int pid, const char *path, const char *argv, const char *argv_end, int error);
+
+void
+cas_exec_trace(int pid, const char *path, const char *argv, const char *argv_end, int error)
+{
+	char key[BP_TRACE_KEY + 1];
+	const char *end, *base;
+
+	if (bp_exits_mode() != 2 || path == NULL || pid <= 0) {
+		return;
+	}
+	for (end = path; end - path < 1024 && *end; end++) {
+	}
+	for (base = end; base > path && base[-1] != '/'; base--) {
+	}
+	/* A pid that was xpcproxy and execs successfully has handed over to its service. A failed exec leaves the label for the
+	 * exit that usually follows. */
+	if (!error && bp_xpc_take(pid, NULL)) {
+		__atomic_fetch_add(&bp_xpc_handed, 1, __ATOMIC_RELAXED);
+		return;
+	}
+	if (error) {
+		bp_trace_key(key, path, end, 1);
+		bp_named_record(bp_exec_fails, &bp_fail_used, key, (uint32_t) error);
+		return;
+	}
+	if (end - base != 8 || __builtin_memcmp(base, "xpcproxy", 8)) {
+		return;
+	}
+	__atomic_fetch_add(&bp_xpc_started, 1, __ATOMIC_RELAXED);
+	/* argv[1]: the string after argv[0], when it lies before the end of argv. */
+	key[0] = '?';
+	key[1] = 0;
+	if (argv != NULL && argv_end != NULL && argv < argv_end && argv_end - argv < 65536) {
+		const char *label = argv;
+
+		while (label < argv_end && *label) {
+			label++;
+		}
+		if (++label < argv_end) {
+			for (end = label; end < argv_end && *end; end++) {
+			}
+			bp_trace_key(key, label, end, 0);
+		}
+	}
+	{
+		unsigned slot = __atomic_fetch_add(&bp_xpc_next, 1, __ATOMIC_RELAXED) % BP_TRACE_PIDS;
+
+		__atomic_store_n(&bp_xpc_pids[slot].pid, 0, __ATOMIC_RELEASE);
+		__builtin_memcpy(bp_xpc_pids[slot].label, key, BP_TRACE_KEY + 1);
+		__atomic_store_n(&bp_xpc_pids[slot].pid, pid, __ATOMIC_RELEASE);
+	}
+}
+
+static void
+bp_xpc_exit(int pid, const char *name, int rv)
+{
+	char key[BP_TRACE_KEY + 1];
+
+	if (bp_exits_mode() != 2 || !bp_readable(name) || !bp_exit_same(name, "xpcproxy")) {
+		return;
+	}
+	__atomic_fetch_add(&bp_xpc_exited, 1, __ATOMIC_RELAXED);
+	if (!bp_xpc_take(pid, key)) {
+		__atomic_fetch_add(&bp_xpc_unknown, 1, __ATOMIC_RELAXED);
+		return;
+	}
+	bp_named_record(bp_xpc_exits, &bp_xpc_used, key, (uint32_t) rv);
 }
 
 /* ------------------------------------------------------------------------- scan-out hand-over */
@@ -942,21 +1120,61 @@ bp_banner_fb8(void)
 	    &native_legacy_copy_n ? (unsigned long long) native_legacy_copy_n : 0ull);
 }
 
+/* cas-exits=2 takes rows 8-10 the same way. First "XPC s<xpcproxy started> h<handed over to its service> x<exited as
+ * xpcproxy> ?<exits of a pid not traced> +<names past the tables>", then X<rank> n<exits> w<last wait status> and the label of
+ * each job whose xpcproxy exited, then E<rank> n<failures> e<last errno> and the tail of each path an exec failed for. */
+static void
+bp_banner_xpc(void)
+{
+	static unsigned tick;
+	unsigned xpc = __atomic_load_n(&bp_xpc_used, __ATOMIC_ACQUIRE), fail = __atomic_load_n(&bp_fail_used, __ATOMIC_ACQUIRE);
+	unsigned count, pages, page, row;
+
+	xpc = xpc > BP_TRACE_NAMES ? BP_TRACE_NAMES : xpc;
+	fail = fail > BP_TRACE_NAMES ? BP_TRACE_NAMES : fail;
+	count = 1 + xpc + fail;
+	pages = (count + 2) / 3;
+	page = tick++ / 4 % pages;
+	for (row = 0; row < 3; row++) {
+		unsigned item = page * 3 + row;
+		char *text = boot_progress_ext[8 + row];
+		struct bp_named *entry;
+
+		text[0] = 0;
+		if (item == 0) {
+			snprintf(text, 48, "XPC s%u h%u x%u ?%u +%u", bp_xpc_started, bp_xpc_handed, bp_xpc_exited, bp_xpc_unknown,
+			    bp_trace_dropped);
+			continue;
+		}
+		if (item <= xpc) {
+			entry = &bp_xpc_exits[item - 1];
+			if (__atomic_load_n(&entry->ready, __ATOMIC_ACQUIRE)) {
+				snprintf(text, 48, "X%u n%u w%x %s", item - 1, entry->count, entry->last, entry->name);
+			}
+			continue;
+		}
+		if (item < count) {
+			entry = &bp_exec_fails[item - 1 - xpc];
+			if (__atomic_load_n(&entry->ready, __ATOMIC_ACQUIRE)) {
+				snprintf(text, 48, "E%u n%u e%u %s", item - 1 - xpc, entry->count, entry->last, entry->name);
+			}
+		}
+	}
+}
+
 /* cas-exits=1 takes rows 8-10: three names a page, a new page every 2 s, names with abnormal exits first. A row is the name's
  * rank, the name, n<exits> a<abnormal>, w<last wait status> and <namespace>/<code> of the last exit reason (hex). */
 static void
 bp_banner_exits(void)
 {
-	static int enabled = -1;
 	static unsigned tick;
 	unsigned order[BP_EXIT_NAMES], count = 0, used, pass, i, row, pages, page;
 
-	if (enabled < 0) {
-		unsigned value = 0;
-
-		enabled = PE_parse_boot_argn("cas-exits", &value, sizeof(value)) && value == 1;
+	if (bp_exits_mode() == 2) {
+		bp_banner_xpc();
+		return;
 	}
-	if (!enabled) {
+	if (bp_exits_mode() != 1) {
 		return;
 	}
 	used = __atomic_load_n(&bp_exit_used, __ATOMIC_ACQUIRE);
