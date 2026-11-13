@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-// From UniXNU-sheng@08cde20edc3254ed6f7df8d0f5384fb887786e8f package/BootWatchdogPolicy.c; the one addition is the call to
-// cas_ca_prefs_plant() (CaPrefs.c, cas-fb-8bit), which needs the same moment: Data mounted, nothing running yet.
+// From UniXNU-sheng@08cde20edc3254ed6f7df8d0f5384fb887786e8f package/BootWatchdogPolicy.c; the additions are the call to
+// cas_ca_prefs_plant() (CaPrefs.c, cas-fb-8bit) and cas_clock_floor() (cas-clock), which need the same moment: Data mounted,
+// nothing running yet.
 // Explicit temporary bring-up policy for an unavailable watchdog backend.
 // Runs after writable scratch Data mounts, before the unchanged launchd exec.
 #include <sys/param.h>
@@ -10,6 +11,7 @@
 #include <sys/fcntl.h>
 #include <sys/stat.h>
 #include <pexpert/pexpert.h>
+#include <kern/clock.h>
 
 static const char policy_head[] =
  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -66,10 +68,24 @@ static int append_job(const char **cursor) {
  *cursor=*e?e+1:e;return 0;
 }
 
+// cas-clock=<seconds since 1970>: this board has no clock driver, so the calendar starts at 0 (31 December 1969 west of
+// Greenwich) on every boot. Before launchd starts it is moved forward to at least that time; a later calendar is left alone.
+volatile uint64_t cas_clock_floor_set;
+static void cas_clock_floor(void) {
+ uint64_t floor=0;clock_sec_t secs=0;clock_usec_t usecs=0;
+ if(!PE_parse_boot_argn("cas-clock",&floor,sizeof(floor)) || !floor)return;
+ clock_get_calendar_microtime(&secs,&usecs);
+ if((uint64_t)secs>=floor)return;
+ clock_set_calendar_microtime((clock_sec_t)floor,0);
+ cas_clock_floor_set=floor;
+ printf("cas-clock: calendar %lu -> %llu\n",(unsigned long)secs,floor);
+}
+
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  proc_t p=process;
  int enabled=0,error=0,fd=-1;int32_t result=0;
  cas_ca_prefs_plant(process,scratch);   // does nothing without cas-fb-8bit; its failures never stop the boot
+ cas_clock_floor();                     // does nothing without cas-clock
  PE_parse_boot_argn("sheng-disable-watchdogd",&enabled,sizeof(enabled));
  if(!PE_parse_boot_argn("sheng-disable-jobs",jobs,sizeof(jobs)))jobs[0]=0;jobs[sizeof(jobs)-1]=0;
  int lite=0;PE_parse_boot_argn("sheng-lite",&lite,sizeof(lite));if(lite!=1)lite=0;
