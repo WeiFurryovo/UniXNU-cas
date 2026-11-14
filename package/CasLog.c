@@ -5,7 +5,7 @@
 // that ends at 0x3b0b7fa). Only that window is written; NativeUfs also admits the 256 MiB export region below it, which this
 // writer never touches. scripts/read-cas-log.py reads it back through TWRP.
 //
-// Window layout (4096-byte blocks; header version 3: 80 Wi-Fi words, version 2 had 64): 0 the header and the rows, 1..32 the newest 128 KiB of the message buffer, NULs dropped.
+// Window layout (4096-byte blocks; header version 4: 112 Wi-Fi words, 3 had 80, 2 had 64): 0 the header and the rows, 1..32 the newest 128 KiB of the message buffer, NULs dropped.
 // The message blocks are written first and the header last, then a cache flush, so a header always describes blocks that
 // are on the medium. Each boot starts over at sequence 1.
 #include <stdint.h>
@@ -28,7 +28,7 @@ extern char boot_progress_ext[11][48];
 extern char cas_wifi_short[3][48];
 extern volatile int32_t cas_wifi_step;
 extern volatile uint32_t cas_wifi_state[32];
-extern volatile uint32_t cas_wifi_s2[80];
+extern volatile uint32_t cas_wifi_s2[112];
 
 // The kernel message buffer (bsd/sys/msgbuf.h); only these leading fields are read.
 struct cas_log_msgbuf {int msg_magic, msg_size, msg_bufx, msg_bufr; char *msg_bufc;};
@@ -41,11 +41,11 @@ struct cas_log_header {
 	uint32_t version, sequence;     // 1; rounds written this boot
 	uint64_t uptime_ns, first_lba;  // at this round; the window's absolute LBA
 	uint32_t msg_bytes, wifi_step;
-	uint32_t wifi_state[32], wifi_s2[80];
+	uint32_t wifi_state[32], wifi_s2[112];
 	char rows[11][48], wifi_rows[3][48];
 };
 _Static_assert(sizeof(struct cas_log_header) <= kBlock, "header block");
-_Static_assert(__builtin_offsetof(struct cas_log_header, rows) == 488, "scripts/read-cas-log.py's HEADER");
+_Static_assert(__builtin_offsetof(struct cas_log_header, rows) == 616, "scripts/read-cas-log.py's HEADER");
 
 // The banner's state for read-back: 1 waiting for the root layout, 2 writing, 3 the window was refused, 4 a write failed.
 volatile uint32_t cas_log_state;
@@ -107,7 +107,7 @@ cas_log_writer(void *argument, int result)
 
 		memset(h, 0, kBlock);
 		memcpy(h->magic, "CASLOG01", 8);
-		h->version = 3;
+		h->version = 4;
 		h->sequence = ++sequence;
 		absolutetime_to_nanoseconds(mach_absolute_time(), &now);
 		h->uptime_ns = now;
@@ -117,7 +117,7 @@ cas_log_writer(void *argument, int result)
 		for (unsigned i = 0; i < 32; i++) {
 			h->wifi_state[i] = cas_wifi_state[i];
 		}
-		for (unsigned i = 0; i < 80; i++) {
+		for (unsigned i = 0; i < 112; i++) {
 			h->wifi_s2[i] = cas_wifi_s2[i];
 		}
 		memcpy(h->rows, boot_progress_ext, sizeof(h->rows));

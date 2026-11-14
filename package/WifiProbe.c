@@ -49,7 +49,7 @@ extern void IODelay(unsigned microseconds);
 char cas_wifi_short[3][48];
 volatile uint32_t cas_wifi_state[32];
 volatile int32_t cas_wifi_step;
-volatile uint32_t cas_wifi_s2[80];
+volatile uint32_t cas_wifi_s2[112];
 
 enum {
 	kGcc = 0x00100000, kTlmmNorth = 0x0f900000, kSmmu = 0x15000000, kParf = 0x01c00000, kPhy = 0x01c06000,
@@ -341,6 +341,8 @@ static void stage4(vm_offset_t parf, vm_offset_t dbi, vm_offset_t atu, vm_offset
 // The SoC reset before the doorbell (step 23): 76 WLAON_SOC_RESET_CAUSE (bits 27:0; bit 28 the command register and bit 29
 // BAR0 had to be put back), 77 MHISTATUS right after the global reset, 78 MHISTATUS after MHICTRL reset | ms it took << 16,
 // 79 WLAON_WARM_SW_ENTRY before it was cleared; 70 BHI ERRDBG2 whenever ERRDBG1 is read.
+// Right after the BHI poll (cnss2's PBL dump): 80 TCSR_PBL_LOGGING, 81 PBL_WLAN_BOOT_CFG, 82 PBL_BOOTSTRAP_STATUS, 83 ERRDBG3,
+// 84..103 PBL's SRAM log at 0x1403d58.
 // Raw words after the doorbell: 68 the first nonzero BHI_STATUS and 69 its ms (ffff none), 75 all-ones reads while polling;
 // 10 s after the poll 71 the endpoint's command register, 72 its BAR0, 73 the root port's link control/status, 74 PARF LTSSM.
 // Steps: 17 stream matched, 18 image placed and bus mastering on, 19 doorbell rung, 20 BHI success, 21 PBL reports SBL.
@@ -549,6 +551,11 @@ static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offse
 		IOSleep(1);
 	}
 	cas_wifi_s2[53] = ms; cas_wifi_s2[75] = dead;
+	// cnss2's cnss_pci_dump_qca6390_sram_mem, at once: TCSR_PBL_LOGGING (80), PBL_WLAN_BOOT_CFG (81), PBL_BOOTSTRAP_STATUS (82),
+	// BHI ERRDBG3 (83) and PBL's log, 80 bytes of SRAM at 0x1403d58 (84..103).
+	cas_wifi_s2[80] = chip_rd(win, 0x1b000f8); cas_wifi_s2[81] = chip_rd(win, 0x1e22b34);
+	cas_wifi_s2[82] = chip_rd(win, 0x1910008); cas_wifi_s2[83] = rd(bar, bhi + kBhiErrDbg1 + 8);
+	for (unsigned i = 0; i < 20; ++i) cas_wifi_s2[84 + i] = chip_rd(win, 0x1403d58 + 4 * i);
 	const int bhi_step = ms == 20000 ? -21 : raw >> 30 == 3 ? -20 : 20;
 	s5_done(bhi_step, bar, bhi);
 	if (bhi_step == 20) {
