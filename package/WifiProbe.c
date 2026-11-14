@@ -317,19 +317,24 @@ static void stage4(vm_offset_t parf, vm_offset_t dbi, vm_offset_t atu, vm_offset
 // endpoint raises no interrupt), and PBL only reads the buffer it is given.
 // The endpoint's DMA goes through apps_smmu, which faults a stream no SMR matches (sCR0.USFCFG, set on this board). PARF's
 // BDF-to-SID translation is left in its reset bypass, so the stream id the endpoint arrives with is not certain: one SMR
-// covers both PCIe0 ids (0x1c00 the root port's, 0x1c01 the endpoint's in the iommu-map) with S2CR BYPASS, alioth's rule for
-// a free slot (SMR invalid and S2CR not TRANSLATE: this SMMU has qcom,skip-init, so idle slots are BYPASS or FAULT), S2CR
-// written and read back before the SMR publishes the match. A valid SMR already matching either id stops the stage. GFSR
-// and GFSYNR0/1 are recorded after each step: an unmatched stream would show there with its id.
+// covers both PCIe0 ids (0x1c00 the root port's, 0x1c01 the endpoint's in the iommu-map), in alioth's free slot (SMR invalid
+// and S2CR not TRANSLATE: this SMMU has qcom,skip-init, so idle slots are BYPASS or FAULT). A valid SMR already matching
+// either id stops the stage. An S2CR of type BYPASS reads back as FAULT here (wifi-005; NativeUfs records the same), so the
+// pass-through is Linux's qcom bypass_quirk, as NativeUfs's SmmuTakeover.h does it for the UFS stream: a context bank with
+// stage 1 off (SCTLR 0), CBA2R VA64 and CBAR type S1_TRANS_S2_BYPASS, and the S2CR TRANSLATE to it. The bank is the highest of
+// the top eight that no valid SMR's TRANSLATE S2CR names and whose SCTLR.M is clear, so the UFS's bank is never shared. Each
+// write is read back before the next; the S2CR before the SMR that publishes the match. GFSR and GFSYNR0/1 are recorded
+// after each step: an unmatched stream would show there with its id.
 // Rows once the stage is under way:
-//   W5 s<step> k<SMR slot> r<SMR>/<S2CR> g<GFSR before>/<now> y<GFSYNR1>
+//   W5 s<step> k<SMR slot> r<SMR>/<S2CR> g<GFSR before>/<now> y<GFSYNR1> b<bank info>/<CBAR>
+//       bank info: bits 7:0 the bank (ff none), 15:8 CBA2R, 23:16 SCTLR before, 31:24 SCTLR after
 //   BHI a<image PA> t<BHI_STATUS> e<BHI_ERRCODE> x<EE> m<ms to status>     t: bits 31:30 2 = success, 3 = error
 //   MH s<MHISTATUS> c<endpoint command> o<root port command> d<PARF BDF_TO_SID_CFG> q<ERRDBG1>
 // Steps: 17 stream matched, 18 image placed and bus mastering on, 19 doorbell rung, 20 BHI success, 21 PBL reports SBL.
-// -17 no free slot, a conflicting SMR or extended stream ids, -18 no image or no buffer below 4 GiB, -19 the endpoint is
+// -17 no free slot or bank, a conflicting SMR, extended stream ids, an unexpected geometry or a write that did not read back, -18 no image or no buffer below 4 GiB, -19 the endpoint is
 // not in PBL, -20 BHI reported an error, -21 no BHI status in 5 s, -22 success but no SBL in 3 s.
 enum {
-	kSblBytes = 512 * 1024, kSmrValid = 1u << 31, kS2crBypass = 1u << 16, kS2crTypeMask = 3u << 16,
+	kSblBytes = 512 * 1024, kSmrValid = 1u << 31, kS2crTypeMask = 3u << 16, kCbarS1TransS2Bypass = 1u << 16,
 	kBhiImgAddrLow = 0x08, kBhiImgAddrHigh = 0x0c, kBhiImgSize = 0x10, kBhiImgTxDb = 0x18, kBhiIntVec = 0x20,
 	kBhiExecEnv = 0x28, kBhiStatus = 0x2c, kBhiErrCode = 0x30, kBhiErrDbg1 = 0x34, kMhiStatus = 0x48,
 	kParfBdfToSidCfg = 0x2c00,
@@ -341,8 +346,9 @@ extern void *memcpy(void *, const void *, size_t);
 
 static void s5_rows(void) {
 	const int step = cas_wifi_step;
-	snprintf(cas_wifi_short[0], 48, "W5 s%s%d k%u r%x/%x g%x/%x y%x", step >= 100 ? ">" : "", step >= 100 ? step - 100 : step,
-	    cas_wifi_s2[42], cas_wifi_s2[43], cas_wifi_s2[44], cas_wifi_s2[45], cas_wifi_s2[46], cas_wifi_s2[55]);
+	snprintf(cas_wifi_short[0], 48, "W5 s%s%d k%u r%x/%x g%x/%x y%x b%x/%x", step >= 100 ? ">" : "",
+	    step >= 100 ? step - 100 : step, cas_wifi_s2[42], cas_wifi_s2[43], cas_wifi_s2[44], cas_wifi_s2[45], cas_wifi_s2[46],
+	    cas_wifi_s2[55], cas_wifi_s2[62], cas_wifi_s2[63]);
 	snprintf(cas_wifi_short[1], 48, "BHI a%x t%x e%x x%x m%u", cas_wifi_s2[47], cas_wifi_s2[49], cas_wifi_s2[50],
 	    cas_wifi_s2[51], cas_wifi_s2[53]);
 	snprintf(cas_wifi_short[2], 48, "MH s%x c%x o%x d%x q%x", cas_wifi_s2[52], cas_wifi_s2[56], cas_wifi_s2[58],
@@ -366,25 +372,49 @@ static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offse
 	cas_wifi_s2[42] = 0xff;
 
 	s2_enter(17);
-	const uint32_t scr0 = rd(smmu, 0), count = rd(smmu, 0x20) & 0xff;
-	if (scr0 & (1u << 3) || !count || count > 128 || bhi < 0x40 || bhi > 0x3000 || (bhi & 3)) {s5_done(-17, bar, 0); return;}
+	cas_wifi_s2[62] = 0xff;
+	const uint32_t scr0 = rd(smmu, 0), count = rd(smmu, 0x20) & 0xff, id1 = rd(smmu, 0x24);
+	const unsigned banks = id1 & 0xff, pages = 1u << (((id1 >> 28) & 7) + 1);
+	if (scr0 & (1u << 3) || !count || count > 128 || (id1 >> 31) || banks < 9 || banks > 128 || pages > 128 ||
+	    (pages + banks) * 4096 > 0xd0000 || bhi < 0x40 || bhi > 0x3000 || (bhi & 3)) {s5_done(-17, bar, 0); return;}
+	const vm_offset_t smmu_all = ml_io_map(kSmmu, (pages + banks) * 4096);
+	if (!smmu_all) {s5_done(-17, bar, 0); return;}
 	unsigned slot = 0xff;
+	uint32_t used[4] = {0};                                                  // banks a valid SMR translates through
 	for (unsigned i = 0; i < count; ++i) {
 		const uint32_t smr = rd(smmu, 0x800 + 4 * i), s2cr = rd(smmu, 0xc00 + 4 * i);
 		if (smr & kSmrValid) {
 			// Bit 0 is the one this SMR leaves free, so a valid SMR matching either id overlaps it.
 			if (((smr ^ kStreamWlan0) & 0x7fffu & ~((smr >> 16) & 0x7fffu) & ~1u) == 0) {cas_wifi_s2[42] = 0x100 | i; slot = 0xfe; break;}
+			if ((s2cr & kS2crTypeMask) == 0) used[(s2cr & 0x7f) >> 5] |= 1u << (s2cr & 31);
 			continue;
 		}
 		if (slot == 0xff && (s2cr & kS2crTypeMask) != 0) slot = i;
 	}
 	if (slot >= 0xfe) {s5_done(-17, bar, 0); return;}
-	wr(smmu, 0xc00 + 4 * slot, kS2crBypass);
+	unsigned bank = 0xff;
+	for (unsigned b = banks - 1; b >= banks - 8; --b) {
+		if (!(used[b >> 5] & (1u << (b & 31))) && !(rd(smmu_all, (pages + b) * 4096) & 1u)) {bank = b; break;}
+	}
+	cas_wifi_s2[42] = slot;
+	if (bank == 0xff) {s5_done(-17, bar, 0); return;}
+	const vm_offset_t cb = smmu_all + (pages + bank) * 4096;
+	const uint32_t cbar_at = 0x1000 + 4 * bank, cba2r_at = 0x1800 + 4 * bank;
+	const uint32_t sctlr_before = rd(cb, 0);
+	wr(cb, 0, 0);
+	if (rd(smmu_all, cba2r_at) != 1) wr(smmu_all, cba2r_at, 1);
+	const uint32_t cba2r = rd(smmu_all, cba2r_at);
+	if (cba2r == 1) wr(smmu_all, cbar_at, kCbarS1TransS2Bypass);
+	cas_wifi_s2[63] = rd(smmu_all, cbar_at);
+	const uint32_t sctlr = rd(cb, 0);
+	cas_wifi_s2[62] = bank | (cba2r & 0xff) << 8 | (sctlr_before & 0xff) << 16 | (sctlr & 0xff) << 24;
+	if (cba2r != 1 || ((cas_wifi_s2[63] >> 16) & 3) != 1 || sctlr != 0) {s5_done(-17, bar, 0); return;}
+	wr(smmu, 0xc00 + 4 * slot, bank);                                       // TRANSLATE, CBNDX = the bank
 	cas_wifi_s2[44] = rd(smmu, 0xc00 + 4 * slot);
-	if (cas_wifi_s2[44] != kS2crBypass) {cas_wifi_s2[42] = slot; s5_done(-17, bar, 0); return;}
+	if (cas_wifi_s2[44] != bank) {s5_done(-17, bar, 0); return;}
 	const uint32_t smr = kSmrValid | (1u << 16) | kStreamWlan0;
 	wr(smmu, 0x800 + 4 * slot, smr);
-	cas_wifi_s2[42] = slot; cas_wifi_s2[43] = rd(smmu, 0x800 + 4 * slot);
+	cas_wifi_s2[43] = rd(smmu, 0x800 + 4 * slot);
 	if (cas_wifi_s2[43] != smr) {s5_done(-17, bar, 0); return;}
 	s5_done(17, bar, 0);
 
