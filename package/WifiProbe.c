@@ -5,6 +5,7 @@
 // own sequence, then whether the PHY reports ready. The endpoint is not touched (WLAN_EN and PERST# stay low) and nothing
 // reaches the DBI, ELBI, iATU or configuration windows. No PMIC write: the PHY's two supplies (pm8150_l5 0.88 V, pm8150_l9
 // 1.2 V, the live FDT's vreg-0p9/vreg-1p8 of qcom,pcie@1c00000) are the UFS PHY's (ufsphy_mem vdda-phy/vdda-pll), which runs.
+// cas-wifi=3: stage 2, then stage 3 (below): WLAN_EN, PERST#, link training and the endpoint's id.
 //
 // The addresses are UniXNU-alioth's (package/alioth_pcie.c, from gcc-kona.c and its own device tree); cas's live FDT has the
 // same qcom,pcie@1c00000 node, pads and SMMU. Only blocks that answer while the controller is collapsed are read: the clock
@@ -46,7 +47,7 @@ extern void IODelay(unsigned microseconds);
 char cas_wifi_short[3][48];
 volatile uint32_t cas_wifi_state[32];
 volatile int32_t cas_wifi_step;
-volatile uint32_t cas_wifi_s2[24];
+volatile uint32_t cas_wifi_s2[32];
 
 enum {
 	kGcc = 0x00100000, kTlmmNorth = 0x0f900000, kSmmu = 0x15000000, kParf = 0x01c00000, kPhy = 0x01c06000,
@@ -147,8 +148,11 @@ enum {
 	kParfClocks = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4), kPhyClocks = kParfClocks | (1u << 6) | (1u << 7),
 };
 
+static void s3_rows(void);
+
 static void s2_rows(void) {
-	const int step = cas_wifi_step;
+	const int step = cas_wifi_step, n = step >= 100 ? step - 100 : step;
+	if (n >= 9 || n <= -9) {s3_rows(); return;}
 	snprintf(cas_wifi_short[0], 48, "W2 s%s%d g%x o%x m%x k%x", step >= 100 ? ">" : "", step >= 100 ? step - 100 : step,
 	    cas_wifi_s2[0], cas_wifi_s2[1], cas_wifi_s2[2], cas_wifi_s2[3]);
 	snprintf(cas_wifi_short[1], 48, "PHY p%x n%u R%x/%x A%x/%x b%x", cas_wifi_s2[4], cas_wifi_s2[5], cas_wifi_s2[6],
@@ -179,7 +183,7 @@ static void s2_done(int step) {
 	cas_wifi_step = step;
 	s2_gcc_read();
 	s2_rows();
-	printf("cas-wifi: s2 step %d: %s | %s | %s\n", step, cas_wifi_short[0], cas_wifi_short[1], cas_wifi_short[2]);
+	printf("cas-wifi: step %d: %s | %s | %s\n", step, cas_wifi_short[0], cas_wifi_short[1], cas_wifi_short[2]);
 }
 
 // clk-rcg2 update_config: the configuration only takes once UPDATE is set and the RCG clears it.
@@ -189,8 +193,113 @@ static void rcg_set(uint32_t cmd, uint32_t cfg) {
 	for (unsigned i = 0; i < 500 && (rd(gcc, cmd) & 1u); ++i) IODelay(1);
 }
 
+// ---- stage 3 ----------------------------------------------------------------------------------------------------------
+// cas-wifi=3 runs stage 2 and, once the PHY is ready, powers the QCA6390 and trains the link: alioth's order (alioth_pcie.c
+// step_endpoint and step_train, link up in its evidence 2026-11-08-pc4-link-up.md), then one configuration read of the
+// endpoint. The pads take the live FDT's states: cnss_wlan_en_active (gpio20, gpio function, 16 mA, pull-up, output high)
+// and pcie0_perst_default (gpio79, gpio function, 2 mA, pull-down), PERST# held low as an output until the release. The
+// chip's own supplies (pm8150_s4/s5/s6, pm8150a_s8, the cnss node's vdd-wlan-*) are not voted: alioth trained the link
+// without that vote. The endpoint's command register is never written, so its bus mastering stays off and it cannot DMA.
+// Rows once the stage is under way:
+//   W3 s<step> t<link ms> l<PARF ltssm> e<ELBI SYS_STTS>      e: bit 10 XMLH_LINK_UP, bits 17:12 the LTSSM state
+//   LK d<DBI 0x80 link control/status> r<root port id> w<gpio20 cfg/io> q<gpio79 cfg/io>     d: bit 29 data link active
+//   EP i<endpoint vendor/device> c<class/revision> b<BAR0> a<iATU region 0 CTRL2>
+// Steps: 9 WLAN_EN high, 10 PERST# released, 11 link up, 12 root port header and iATU set, 13 configuration read returned
+// something other than Qualcomm's id, 14 the endpoint answered as Qualcomm (17cb). -9 a window did not map, -11 no link
+// in 1 s.
+enum {
+	kDbi = 0x60000000, kAtu = 0x60001000, kConf = 0x60100000, kWlanEn = 20, kPerst = 79,
+	kTlmmOut = 2u, kTlmmOe = 1u << 9, kElbiStatus = 0xf28, kLinkStatus = 0x80,
+};
+
+static void s3_pads(void) {
+	cas_wifi_s2[21] = (rd(tlmm, kWlanEn * 0x1000u) & 0x3ff) | (rd(tlmm, kWlanEn * 0x1000u + 4) & 3) << 16;
+	cas_wifi_s2[22] = (rd(tlmm, kPerst * 0x1000u) & 0x3ff) | (rd(tlmm, kPerst * 0x1000u + 4) & 3) << 16;
+}
+
+static void s3_rows(void) {
+	const int step = cas_wifi_step;
+	snprintf(cas_wifi_short[0], 48, "W3 s%s%d t%u l%x e%x", step >= 100 ? ">" : "", step >= 100 ? step - 100 : step,
+	    cas_wifi_s2[17], cas_wifi_s2[23], cas_wifi_s2[18]);
+	snprintf(cas_wifi_short[1], 48, "LK d%x r%x w%x/%x q%x/%x", cas_wifi_s2[19], cas_wifi_s2[20], cas_wifi_s2[21] & 0xffff,
+	    cas_wifi_s2[21] >> 16, cas_wifi_s2[22] & 0xffff, cas_wifi_s2[22] >> 16);
+	snprintf(cas_wifi_short[2], 48, "EP i%x c%x b%x a%x", cas_wifi_s2[24], cas_wifi_s2[25], cas_wifi_s2[26], cas_wifi_s2[27]);
+}
+
+static void stage3(vm_offset_t parf) {
+	const vm_offset_t dbi = ml_io_map(kDbi, 0x1000), atu = ml_io_map(kAtu, 0x1000), conf = ml_io_map(kConf, 0x1000);
+	if (!dbi || !atu || !conf) {s2_done(-9); return;}
+
+	// Each pad takes its level before its output enable, so neither line glitches.
+	s2_enter(9);
+	wr(tlmm, kPerst * 0x1000u + 4, 0);
+	wr(tlmm, kPerst * 0x1000u, 1u | kTlmmOe);                                   // gpio, pull-down, 2 mA, output low
+	wr(tlmm, kWlanEn * 0x1000u + 4, rd(tlmm, kWlanEn * 0x1000u + 4) & ~kTlmmOut);
+	wr(tlmm, kWlanEn * 0x1000u, 3u | ((16u / 2 - 1) << 6) | kTlmmOe);           // gpio, pull-up, 16 mA, output
+	wr(tlmm, kWlanEn * 0x1000u + 4, kTlmmOut);
+	IOSleep(100);                                                                // PCIe Tpvperl: power stable 100 ms before PERST#
+	s3_pads();
+	s2_done(9);
+
+	s2_enter(10);
+	wr(tlmm, kPerst * 0x1000u + 4, kTlmmOut);
+	IOSleep(10);                                                                 // qcom,ep-latency
+	s3_pads();
+	s2_done(10);
+
+	// pci-msm.c's training words, written after PERST# (DBI accesses before it can hang), then PARF_LTSSM LTSSM_EN.
+	s2_enter(11);
+	wr(dbi, 0x80c, (rd(dbi, 0x80c) & ~0x1f00u) | (1u << 8));                   // GEN3_GEN2_CTRL
+	wr(dbi, 0x8a8, rd(dbi, 0x8a8) | 0x20u);                                     // GEN3_EQ_CONTROL
+	wr(dbi, 0x890, rd(dbi, 0x890) & ~1u);                                       // GEN3_RELATED
+	const uint32_t misc = rd(dbi, 0x8bc);
+	wr(dbi, 0x8bc, misc | 1u);                                                   // MISC_CONTROL_1: DBI_RO_WR_EN
+	wr(dbi, 0x154, 0x55555555u);                                                 // GEN3 lane presets
+	wr(dbi, 0x8bc, misc & ~1u);
+	wr(dbi, 0x78, (rd(dbi, 0x78) & ~0x7000u) | (5u << 12));                     // device control: max read request 4 KiB
+	wr(parf, 0x1b0, rd(parf, 0x1b0) | (1u << 8));
+	unsigned ms = 0;
+	uint32_t elbi = 0, link = 0;
+	for (; ms < 1000; ++ms) {
+		elbi = rd(dbi, kElbiStatus); link = rd(dbi, kLinkStatus);
+		if ((elbi & 0x400u) && (link & (1u << 29))) break;
+		IOSleep(1);
+	}
+	cas_wifi_s2[17] = ms; cas_wifi_s2[18] = elbi; cas_wifi_s2[19] = link; cas_wifi_s2[20] = rd(dbi, 0);
+	cas_wifi_s2[23] = rd(parf, 0x1b0);
+	if (ms == 1000) {s2_done(-11); return;}
+	s2_done(11);
+
+	// dw_pcie_setup_rc's bus numbers (0, 1, 1) and memory decoding on the root port; this does not turn its bus mastering on.
+// Then outbound iATU region 0 (unrolled, the live FDT's "iatu" window) turns the first 4 KiB of "conf" into type 0
+	// configuration accesses to bus 1 device 0, the order msm_pcie_iatu_config writes: disabled, type, window, target, enabled.
+	s2_enter(12);
+	wr(dbi, 0x8bc, rd(dbi, 0x8bc) | 1u);
+	wr(dbi, 0x18, (rd(dbi, 0x18) & 0xff000000u) | 0x00010100u);
+	wr(dbi, 0x04, rd(dbi, 0x04) | 0x2u);
+	wr(dbi, 0x8bc, rd(dbi, 0x8bc) & ~1u);
+	wr(atu, 0x04, 0);
+	wr(atu, 0x00, 0x4u);                                                         // CFG0
+	wr(atu, 0x08, kConf);
+	wr(atu, 0x0c, 0);
+	wr(atu, 0x10, kConf + 0xfff);
+	wr(atu, 0x14, 1u << 24);                                                     // bus 1, device 0, function 0
+	wr(atu, 0x18, 0);
+	wr(atu, 0x04, 1u << 31);
+	for (unsigned i = 0; i < 5 && !(rd(atu, 0x04) & (1u << 31)); ++i) IODelay(10);
+	cas_wifi_s2[27] = rd(atu, 0x04);
+	s2_done(12);
+
+	s2_enter(13);
+	cas_wifi_s2[24] = rd(conf, 0x00);
+	cas_wifi_s2[25] = rd(conf, 0x08);
+	cas_wifi_s2[26] = rd(conf, 0x10);
+	cas_wifi_s2[17] = ms; cas_wifi_s2[18] = rd(dbi, kElbiStatus); cas_wifi_s2[19] = rd(dbi, kLinkStatus);
+	s2_done((cas_wifi_s2[24] & 0xffff) == 0x17cb ? 14 : 13);
+}
+
 static void stage2(void *argument, int result) {
-	(void)argument; (void)result;
+	(void)result;
 	IOSleep(20000);
 	const vm_offset_t parf = ml_io_map(kParf, 0x2000), phy = ml_io_map(kPhy, 0x1000);
 	if (!parf || !phy) {cas_wifi_step = -1; s2_rows(); return;}
@@ -250,11 +359,12 @@ static void stage2(void *argument, int result) {
 	cas_wifi_s2[4] = status; cas_wifi_s2[5] = polls;
 	cas_wifi_s2[13] = rd(parf, 0x1b0);
 	s2_done(status & (1u << 6) ? 8 : 7);
+	if (!(status & (1u << 6)) && (uintptr_t)argument == 3) stage3(parf);
 }
 
 void cas_wifi_probe(void) {
 	unsigned mode = 0;
-	if (!PE_parse_boot_argn("cas-wifi", &mode, sizeof(mode)) || (mode != 1 && mode != 2)) return;
+	if (!PE_parse_boot_argn("cas-wifi", &mode, sizeof(mode)) || mode < 1 || mode > 3) return;
 
 	gcc = ml_io_map(kGcc, 0x100000);
 	tlmm = ml_io_map(kTlmmNorth, 0x80000);
@@ -262,8 +372,8 @@ void cas_wifi_probe(void) {
 	if (!gcc || !tlmm || !smmu) {snprintf(cas_wifi_short[0], 48, "WGC map failed %d%d%d", !gcc, !tlmm, !smmu); return;}
 	snapshot();
 	cas_wifi_step = 1;
-	if (mode == 2) {
+	if (mode >= 2) {
 		void *thread = NULL;
-		if (kernel_thread_start(stage2, NULL, &thread) == 0) thread_deallocate(thread);
+		if (kernel_thread_start(stage2, (void *)(uintptr_t)mode, &thread) == 0) thread_deallocate(thread);
 	}
 }
