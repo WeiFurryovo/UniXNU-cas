@@ -343,6 +343,7 @@ static void stage4(vm_offset_t parf, vm_offset_t dbi, vm_offset_t atu, vm_offset
 // 79 WLAON_WARM_SW_ENTRY before it was cleared; 70 BHI ERRDBG2 whenever ERRDBG1 is read.
 // Right after the BHI poll (cnss2's PBL dump): 80 TCSR_PBL_LOGGING, 81 PBL_WLAN_BOOT_CFG, 82 PBL_BOOTSTRAP_STATUS, 83 ERRDBG3,
 // 84..103 PBL's SRAM log at 0x1403d58.
+// cas-wifi-fault=1 (the bank faults every access instead of passing it through): 104..111, see step 19.
 // Raw words after the doorbell: 68 the first nonzero BHI_STATUS and 69 its ms (ffff none), 75 all-ones reads while polling;
 // 10 s after the poll 71 the endpoint's command register, 72 its BAR0, 73 the root port's link control/status, 74 PARF LTSSM.
 // Steps: 17 stream matched, 18 image placed and bus mastering on, 19 doorbell rung, 20 BHI success, 21 PBL reports SBL.
@@ -530,6 +531,18 @@ static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offse
 	s2_enter(19);
 	const uint32_t ee = rd(bar, bhi + kBhiExecEnv), state = (rd(bar, kMhiStatus) >> 8) & 0xff;
 	if (ee != 0 || state == 0xff) {s5_done(-19, bar, bhi); return;}
+	// cas-wifi-fault=1: the bank translates instead of passing through, with both table walks disabled (TCR EPD0/EPD1), so every
+	// endpoint read terminates with a translation fault the bank records (SCTLR M | CFRE, no interrupt): whether PBL's DMA reaches
+	// apps_smmu at all, at which address and with which stream id. Words 104 SCTLR and 105 TCR read back; after the poll 106
+	// FSR, 107/108 FAR, 109 FSYNR0, 110 CBFRSYNRA (the stream id), 111 SCTLR again.
+	unsigned fault_probe = 0;
+	if (PE_parse_boot_argn("cas-wifi-fault", &fault_probe, sizeof(fault_probe)) && fault_probe == 1) {
+		wr(cb, 0x30, 0x00a000a0u);                                            // T0SZ/T1SZ 32, EPD0, EPD1, 4 KiB granule
+		wr(cb, 0x58, rd(cb, 0x58));                                           // FSR, write-one-to-clear
+		wr(cb, 0, 0x21u);                                                     // M, CFRE
+		__asm__ volatile("dsb sy" ::: "memory");
+		cas_wifi_s2[104] = rd(cb, 0); cas_wifi_s2[105] = rd(cb, 0x30);
+	}
 	wr(bar, bhi + kBhiIntVec, 0);
 	wr(bar, bhi + kBhiStatus, 0);
 	wr(bar, bhi + kBhiImgAddrHigh, (uint32_t)(pa >> 32));
@@ -551,6 +564,10 @@ static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offse
 		IOSleep(1);
 	}
 	cas_wifi_s2[53] = ms; cas_wifi_s2[75] = dead;
+	if (fault_probe == 1) {
+		cas_wifi_s2[106] = rd(cb, 0x58); cas_wifi_s2[107] = rd(cb, 0x60); cas_wifi_s2[108] = rd(cb, 0x64);
+		cas_wifi_s2[109] = rd(cb, 0x68); cas_wifi_s2[110] = rd(smmu_all, 4096 + 0x400 + 4 * bank); cas_wifi_s2[111] = rd(cb, 0);
+	}
 	// cnss2's cnss_pci_dump_qca6390_sram_mem, at once: TCSR_PBL_LOGGING (80), PBL_WLAN_BOOT_CFG (81), PBL_BOOTSTRAP_STATUS (82),
 	// BHI ERRDBG3 (83) and PBL's log, 80 bytes of SRAM at 0x1403d58 (84..103).
 	cas_wifi_s2[80] = chip_rd(win, 0x1b000f8); cas_wifi_s2[81] = chip_rd(win, 0x1e22b34);
