@@ -338,11 +338,15 @@ static void stage4(vm_offset_t parf, vm_offset_t dbi, vm_offset_t atu, vm_offset
 // first 512 KiB of 0xc0000000..0xffffffff, DDR in the live FDT's memory node that no reserved-memory node, UEFI map entry or
 // XNU range covers, mapped as device memory (so no cache maintenance) and written a word at a time, then read back whole.
 // Raw word 66: 1 mapped, 3 the read-back matched; 67 the first mismatching word index when it did not.
+// The SoC reset before the doorbell (step 23): 76 WLAON_SOC_RESET_CAUSE (bits 27:0; bit 28 the command register and bit 29
+// BAR0 had to be put back), 77 MHISTATUS right after the global reset, 78 MHISTATUS after MHICTRL reset | ms it took << 16,
+// 79 WLAON_WARM_SW_ENTRY before it was cleared; 70 BHI ERRDBG2 whenever ERRDBG1 is read.
 // Raw words after the doorbell: 68 the first nonzero BHI_STATUS and 69 its ms (ffff none), 75 all-ones reads while polling;
 // 10 s after the poll 71 the endpoint's command register, 72 its BAR0, 73 the root port's link control/status, 74 PARF LTSSM.
 // Steps: 17 stream matched, 18 image placed and bus mastering on, 19 doorbell rung, 20 BHI success, 21 PBL reports SBL.
 // -17 no free slot or bank, a conflicting SMR, extended stream ids, an unexpected geometry or a write that did not read back, -18 no image, the buffer could not be mapped or did not read back, -19 the endpoint is
-// not in PBL, -20 BHI reported an error, -21 no BHI status in 20 s, -22 success but no SBL in 3 s.
+// not in PBL, -20 BHI reported an error, -21 no BHI status in 20 s, -22 success but no SBL in 3 s, -23 the endpoint not
+// back in PBL within 1 s of the SoC reset (23: it is; runs between 18 and 19).
 enum {
 	kSblBytes = 512 * 1024, kSmrValid = 1u << 31, kS2crTypeMask = 3u << 16, kCbarS1TransS2Bypass = 1u << 16,
 	kBhiImgAddrLow = 0x08, kBhiImgAddrHigh = 0x0c, kBhiImgSize = 0x10, kBhiImgTxDb = 0x18, kBhiIntVec = 0x20,
@@ -364,12 +368,30 @@ static void s5_rows(void) {
 	    cas_wifi_s2[57], cas_wifi_s2[61]);
 }
 
+// QCA6390 registers past BAR + 0x80000 go through its window: BAR + 0x310c takes 0x40000000 | offset bits 24:19, the register
+// is then at BAR + 0x80000 + offset bits 18:0 (ath11k pcic.h, ath11k_pci_window_write32). win maps the whole 1 MiB BAR.
+static uint32_t chip_window = ~0u;
+static void chip_select(vm_offset_t win, uint32_t offset) {
+	const uint32_t window = (offset >> 19) & 0x3fu;
+	if (window != chip_window) {wr(win, 0x310c, 0x40000000u | window); (void)rd(win, 0x310c); chip_window = window;}
+}
+static uint32_t chip_rd(vm_offset_t win, uint32_t offset) {
+	if (offset < 0x80000) return rd(win, offset);
+	chip_select(win, offset);
+	return rd(win, 0x80000 + (offset & 0x7ffffu));
+}
+static void chip_wr(vm_offset_t win, uint32_t offset, uint32_t value) {
+	if (offset < 0x80000) {wr(win, offset, value); return;}
+	chip_select(win, offset);
+	wr(win, 0x80000 + (offset & 0x7ffffu), value);
+}
+
 static void s5_done(int step, vm_offset_t bar, uint32_t bhi) {
 	cas_wifi_s2[46] = rd(smmu, 0x48); cas_wifi_s2[54] = rd(smmu, 0x50); cas_wifi_s2[55] = rd(smmu, 0x54);
 	if (bhi) {
 		cas_wifi_s2[49] = rd(bar, bhi + kBhiStatus); cas_wifi_s2[50] = rd(bar, bhi + kBhiErrCode);
 		cas_wifi_s2[51] = rd(bar, bhi + kBhiExecEnv); cas_wifi_s2[61] = rd(bar, bhi + kBhiErrDbg1);
-		cas_wifi_s2[52] = rd(bar, kMhiStatus);
+		cas_wifi_s2[52] = rd(bar, kMhiStatus); cas_wifi_s2[70] = rd(bar, bhi + kBhiErrDbg1 + 4);
 	}
 	s2_done(step);
 }
@@ -457,6 +479,51 @@ static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offse
 	cas_wifi_s2[56] = rd(conf, 0x04); cas_wifi_s2[58] = rd(dbi, 0x04);
 	if ((cas_wifi_s2[56] & 0x6u) != 0x6u || (cas_wifi_s2[58] & 0x6u) != 0x6u) {s5_done(-18, bar, 0); return;}
 	s5_done(18, bar, bhi);
+
+	// ath11k_pci_power_up's ath11k_pci_sw_reset(power_on) before MHI starts: the chip's own LTSSM and hot-reset bits, its
+	// interrupts left by the hot reset, the QFPROM blow supply off, the BHIe vectors cleared, the warm-boot marker cleared
+	// (read-clear reset cause read), the SoC global reset, then MHICTRL reset for the SYSERR the global reset leaves. All of it
+	// is the QCA6390's own registers through BAR0. wifi-005d/f/g rang BHI on a PBL that had sat untouched for minutes after
+	// PERST#, without this, and got BHI error 0xef128100 at 316 ms each time. fix_l1ss is left out (ASPM is off: link
+	// control 0x...08). After it the endpoint must still decode its BAR with its command bits and be in PBL; otherwise -23.
+	s2_enter(23);
+	const vm_offset_t win = ml_io_map(kMem, 0x100000);
+	if (!win) {s5_done(-23, bar, bhi); return;}
+	chip_window = ~0u;
+	IOSleep(100);
+	uint32_t v = chip_rd(win, 0x1e081b0);
+	for (unsigned i = 0; v != 0x111 && i < 5; ++i) {
+		if (v == 0xffffffffu) IOSleep(5);
+		chip_wr(win, 0x1e081b0, 0x111);
+		v = chip_rd(win, 0x1e081b0);
+	}
+	chip_wr(win, 0x1e402bc, chip_rd(win, 0x1e402bc) | 0x10u);
+	IOSleep(5);
+	chip_wr(win, 0x1e08228, 0xffffffffu);
+	chip_wr(win, 0x1f8031c, chip_rd(win, 0x1f8031c) & ~0x4u);
+	chip_wr(win, 0x360, 0); chip_wr(win, 0x368, 0); chip_wr(win, 0x394, 0); chip_wr(win, 0x39c, 0);
+	cas_wifi_s2[79] = chip_rd(win, 0x1f80504);
+	IOSleep(10);
+	chip_wr(win, 0x1f80504, 0);
+	IOSleep(10);
+	cas_wifi_s2[76] = chip_rd(win, 0x1f8060c) & 0x0fffffffu;
+	v = chip_rd(win, 0x3008);
+	chip_wr(win, 0x3008, v | 1u);
+	IOSleep(10);
+	chip_wr(win, 0x3008, v & ~1u);
+	IOSleep(10);
+	chip_window = ~0u;                                                          // the reset clears the window register
+	cas_wifi_s2[77] = rd(bar, kMhiStatus);
+	wr(bar, 0x38, 0x2);                                                         // MHICTRL reset
+	unsigned settle = 0;
+	for (; settle < 1000 && ((rd(bar, 0x38) & 0x2u) || rd(bar, kMhiStatus) == 0xffffffffu); ++settle) IOSleep(1);
+	cas_wifi_s2[78] = (rd(bar, kMhiStatus) & 0xffffu) | settle << 16;
+	// The endpoint's command register and BAR0 survive a SoC reset in ath11k's view; if either did not, they go back and
+	// bit 28/29 of word 76 says so.
+	if ((rd(conf, 0x04) & 0x6u) != 0x6u) {wr(conf, 0x04, (rd(conf, 0x04) & 0xffffu) | 0x6u); cas_wifi_s2[76] |= 1u << 28;}
+	if ((rd(conf, 0x10) & ~0xfu) != kMem) {wr(conf, 0x10, kMem); wr(conf, 0x14, 0); cas_wifi_s2[76] |= 1u << 29;}
+	if (settle == 1000 || rd(bar, bhi + kBhiExecEnv) != 0) {s5_done(-23, bar, bhi); return;}
+	s5_done(23, bar, bhi);
 
 	s2_enter(19);
 	const uint32_t ee = rd(bar, bhi + kBhiExecEnv), state = (rd(bar, kMhiStatus) >> 8) & 0xff;
