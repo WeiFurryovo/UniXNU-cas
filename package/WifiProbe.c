@@ -471,14 +471,17 @@ static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offse
 	cas_wifi_s2[57] = rd(parf, kParfBdfToSidCfg);
 	// PARF's BDF-to-SID lookup is on (BDF_TO_SID_CFG bit 0 BYPASS reads 0) with an empty table, which Linux never leaves it
 	// in: qcom_pcie_config_sid_1_9_0 fills it from iommu-map, entry crc8(BDF big-endian, poly 7) = BDF << 16 | (SID - 0x1c00)
-	// << 8 | next. The root port's entry (BDF 0, offset 0, hash 0) is all zeros; the endpoint's (BDF 0x100, offset 1) goes
-	// at hash 0x15, written only into an empty table. wifi-005j's fault probe saw no endpoint access reach the bank at all.
-	// Word 57 bits 31:16 count the nonzero entries found before, word 60 is the endpoint's entry read back.
+	// << 8 | next, after zeroing the first 255 entries as it does. The root port's entry (BDF 0, offset 0, hash 0) is all zeros;
+	// the endpoint's (BDF 0x100, offset 1) goes at hash 0x15. wifi-005j's fault probe saw no endpoint access reach the bank,
+	// and wifi-005k found all 256 entries nonzero, entry 0x15 0xa828d429: noise nothing had written, which a lookup walks.
+	// Word 57: bits 3:0 BDF_TO_SID_CFG, 12:4 the nonzero entries left after, 31:16 those found before; 60 entry 0x15.
 	{
-		unsigned nonzero = 0;
-		for (unsigned i = 0; i < 256; ++i) nonzero += rd(parf, 0x2000 + 4 * i) != 0;
-		cas_wifi_s2[57] |= nonzero << 16;
-		if (!nonzero) wr(parf, 0x2000 + 4 * 0x15, 0x100u << 16 | 1u << 8);
+		unsigned before = 0, after = 0;
+		for (unsigned i = 0; i < 256; ++i) before += rd(parf, 0x2000 + 4 * i) != 0;
+		for (unsigned i = 0; i < 255; ++i) wr(parf, 0x2000 + 4 * i, 0);
+		wr(parf, 0x2000 + 4 * 0x15, 0x100u << 16 | 1u << 8);
+		for (unsigned i = 0; i < 255; ++i) after += rd(parf, 0x2000 + 4 * i) != 0;
+		cas_wifi_s2[57] = (cas_wifi_s2[57] & 0xfu) | after << 4 | before << 16;
 		cas_wifi_s2[60] = rd(parf, 0x2000 + 4 * 0x15);
 	}
 	cas_wifi_s2[45] = rd(smmu, 0x48);
