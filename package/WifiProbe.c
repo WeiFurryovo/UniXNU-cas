@@ -338,9 +338,11 @@ static void stage4(vm_offset_t parf, vm_offset_t dbi, vm_offset_t atu, vm_offset
 // first 512 KiB of 0xc0000000..0xffffffff, DDR in the live FDT's memory node that no reserved-memory node, UEFI map entry or
 // XNU range covers, mapped as device memory (so no cache maintenance) and written a word at a time, then read back whole.
 // Raw word 66: 1 mapped, 3 the read-back matched; 67 the first mismatching word index when it did not.
+// Raw words after the doorbell: 68 the first nonzero BHI_STATUS and 69 its ms (ffff none), 75 all-ones reads while polling;
+// 10 s after the poll 71 the endpoint's command register, 72 its BAR0, 73 the root port's link control/status, 74 PARF LTSSM.
 // Steps: 17 stream matched, 18 image placed and bus mastering on, 19 doorbell rung, 20 BHI success, 21 PBL reports SBL.
 // -17 no free slot or bank, a conflicting SMR, extended stream ids, an unexpected geometry or a write that did not read back, -18 no image, the buffer could not be mapped or did not read back, -19 the endpoint is
-// not in PBL, -20 BHI reported an error, -21 no BHI status in 5 s, -22 success but no SBL in 3 s.
+// not in PBL, -20 BHI reported an error, -21 no BHI status in 20 s, -22 success but no SBL in 3 s.
 enum {
 	kSblBytes = 512 * 1024, kSmrValid = 1u << 31, kS2crTypeMask = 3u << 16, kCbarS1TransS2Bypass = 1u << 16,
 	kBhiImgAddrLow = 0x08, kBhiImgAddrHigh = 0x0c, kBhiImgSize = 0x10, kBhiImgTxDb = 0x18, kBhiIntVec = 0x20,
@@ -467,23 +469,32 @@ static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offse
 	wr(bar, bhi + kBhiImgTxDb, (rd(bar, bhi + kBhiImgTxDb) & ~0x3fffffffu) | 0x0ca5cafeu);   // a nonzero session id
 	s5_done(19, bar, bhi);
 
-	unsigned ms = 0;
-	uint32_t status = 0;
-	for (; ms < 5000; ++ms) {
-		status = rd(bar, bhi + kBhiStatus) >> 30;
-		if (status) break;
+	// BHI_STATUS reading all ones is the endpoint not answering (UniXNU-sheng's MhiBoot: the link retrains while the boot loader
+	// starts), not an error: wifi-005d/f stopped on it after 316 ms. Those reads are counted and the poll goes on, 20 s at most.
+	unsigned ms = 0, dead = 0;
+	uint32_t raw = 0;
+	cas_wifi_s2[68] = 0; cas_wifi_s2[69] = 0xffff;
+	for (; ms < 20000; ++ms) {
+		raw = rd(bar, bhi + kBhiStatus);
+		if (raw && cas_wifi_s2[69] == 0xffff) {cas_wifi_s2[68] = raw; cas_wifi_s2[69] = ms;}
+		if (raw == 0xffffffffu) ++dead;
+		else if (raw >> 30 == 2 || raw >> 30 == 3) break;
 		IOSleep(1);
 	}
-	cas_wifi_s2[53] = ms;
-	if (status != 2) {s5_done(status == 3 ? -20 : -21, bar, bhi); return;}
-	s5_done(20, bar, bhi);
-
-	unsigned wait = 0;
-	for (; wait < 3000 && rd(bar, bhi + kBhiExecEnv) == 0; ++wait) IOSleep(1);
-	cas_wifi_s2[60] = wait;
-	s5_done(rd(bar, bhi + kBhiExecEnv) == 1 ? 21 : -22, bar, bhi);
-	// The state keeps moving after the stage ends (SBL waits for BHIe, then gives up): one more reading 10 s later.
+	cas_wifi_s2[53] = ms; cas_wifi_s2[75] = dead;
+	const int bhi_step = ms == 20000 ? -21 : raw >> 30 == 3 ? -20 : 20;
+	s5_done(bhi_step, bar, bhi);
+	if (bhi_step == 20) {
+		unsigned wait = 0;
+		for (; wait < 3000 && rd(bar, bhi + kBhiExecEnv) == 0; ++wait) IOSleep(1);
+		cas_wifi_s2[60] = wait;
+		s5_done(rd(bar, bhi + kBhiExecEnv) == 1 ? 21 : -22, bar, bhi);
+	}
+	// Whatever the outcome, 10 s later: the BHI and MHI state, and whether the endpoint still decodes its BAR (its command
+	// register and BAR0 through the configuration window), the root port's link status and PARF's LTSSM word.
 	IOSleep(10000);
+	cas_wifi_s2[71] = rd(conf, 0x04); cas_wifi_s2[72] = rd(conf, 0x10);
+	cas_wifi_s2[73] = rd(dbi, 0x80); cas_wifi_s2[74] = rd(parf, 0x1b0);
 	s5_done(cas_wifi_step, bar, bhi);
 }
 
