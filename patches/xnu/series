@@ -1,3 +1,4 @@
 # Device XNU patches, applied after the arch, SM8250 and iPadOS 17 profile series.
 cas-early-pmgr.patch
 cas-exec-trace.patch
+cas-rtc.patch

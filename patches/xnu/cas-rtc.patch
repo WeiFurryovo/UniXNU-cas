@@ -1,0 +1,34 @@
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -37,6 +37,11 @@
+ 
+ // cas: published by ShengPlatformPower (board kit), see IOPlatformExpert::start.
+ extern "C" void sheng_pmgr_run(void);
++#if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
++// cas: the PM8150 RTC with an offset kept in Data (CasRtc.c, cas-rtc=1; 0 and nothing without it).
++extern "C" long cas_rtc_get(void);
++extern "C" void cas_rtc_set(long secs);
++#endif
+ #include <IOKit/IORangeAllocator.h>
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/pwr_mgt/RootDomain.h>
+@@ -400,12 +405,19 @@
+ long
+ IOPlatformExpert::getGMTTimeOfDay(void)
+ {
++#if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
++	return cas_rtc_get();
++#else
+ 	return 0;
++#endif
+ }
+ 
+ void
+ IOPlatformExpert::setGMTTimeOfDay(long secs)
+ {
++#if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
++	cas_rtc_set(secs);
++#endif
+ }
+ 
+ 

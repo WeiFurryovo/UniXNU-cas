@@ -1142,6 +1142,22 @@ bp_banner_fb8(void)
 	    &native_legacy_copy_n ? (unsigned long long) native_legacy_copy_n : 0ull);
 }
 
+/* cas-rtc=1 (CasRtc.c) takes row 9 unless the cas-exits or client pages are on: status (codes in CasRtc.c), the PM8150 RTC
+ * count, the offset to real time, the arbiter APID it reads through, and stores of the offset / the last store's error. */
+extern volatile int cas_rtc_status, cas_rtc_apid, cas_rtc_saves, cas_rtc_save_error;
+extern volatile uint32_t cas_rtc_raw;
+extern volatile int64_t cas_rtc_offset;
+
+static void
+bp_banner_rtc(void)
+{
+	if (!cas_rtc_status) {
+		return;
+	}
+	snprintf(boot_progress_ext[9], 48, "RTC s%d r%u o%lld a%d w%d/%d", cas_rtc_status, cas_rtc_raw,
+	    (long long) cas_rtc_offset, cas_rtc_apid, cas_rtc_saves, cas_rtc_save_error);
+}
+
 /* sheng-staged-apps=1 copies the OS volume's deletable system apps into Data before launchd (zzy-staged-system-apps.patch):
  * stage (1 copying, 2 copied, 3 copied on an earlier boot, -1 no source, -2 no memory), files, MiB, failures, last error. */
 extern volatile int native_staged_apps_stage __attribute__((weak_import));
@@ -1293,6 +1309,7 @@ bp_banner_thread(void *argument, int result)
 		bp_banner_smp();
 		bp_banner_data();
 		bp_banner_fb8();
+		bp_banner_rtc();
 		bp_banner_exits();
 		if (&native_gpu_short && native_gpu_short[0][0]) {
 			static const unsigned gpu_rows[6] = {0, 1, 2, 4, 5, 6};   /* all but the DATA and FREQ rows */

@@ -89,11 +89,19 @@ prefs_command = [str(prefs_source) if arg == str(policy_source) else str(prefs_o
                  for arg in policy_command]
 assert prefs_command.count(str(prefs_source)) == 1 and prefs_command.count(str(prefs_obj)) == 1
 subprocess.run(prefs_command, cwd=policy_record['directory'], check=True, timeout=120)
+# cas-rtc (CasRtc.c, ButtonsCore.h's arbiter arithmetic beside it): called from the policy and from IOPlatformExpert
+# (cas-rtc.patch); BSD code as well (vnode KPI), same flags.
+rtc_source = ROOT / 'kits/cas/CasRtc.c'
+rtc_obj = OUT / 'CasRtc.o'
+rtc_command = [str(rtc_source) if arg == str(policy_source) else str(rtc_obj) if arg == str(policy_obj) else arg
+               for arg in policy_command]
+assert rtc_command.count(str(rtc_source)) == 1 and rtc_command.count(str(rtc_obj)) == 1
+subprocess.run(rtc_command, cwd=policy_record['directory'], check=True, timeout=120)
 
 # The archive is force-loaded, so everything its objects import must already be in the kernel or in the archive itself. Weak
 # imports (the touch driver's umi_touch_snapshot, linked from the display archive when touch is built) may be absent.
 KERNEL = ROOT.parent / 'kernel/kernel.macho'
-objects = (obj, policy_obj, prefs_obj)
+objects = (obj, policy_obj, prefs_obj, rtc_obj)
 undefined = sorted({line.split()[-1] for o in objects
                     for line in subprocess.run([NM, '-m', '-u', str(o)], capture_output=True, text=True,
                                                check=True).stdout.splitlines() if line.strip() and ' weak ' not in line})
@@ -118,6 +126,7 @@ subprocess.run([AR, 'rcs', str(archive), *map(str, objects)], check=True, timeou
     'font_sha256': hashlib.sha256(FONT.read_bytes()).hexdigest(),
     'watchdog_policy_sha256': hashlib.sha256(policy_source.read_bytes()).hexdigest(),
     'ca_prefs_sha256': hashlib.sha256(prefs_source.read_bytes()).hexdigest(),
+    'cas_rtc_sha256': hashlib.sha256(rtc_source.read_bytes()).hexdigest(),
     'ca_prefs_merge_sha256': hashlib.sha256((ROOT / 'kits/cas/CaPrefsMerge.h').read_bytes()).hexdigest(),
     'archive_sha256': hashlib.sha256(archive.read_bytes()).hexdigest(),
     'undefined_symbols': undefined,
