@@ -8,6 +8,7 @@
 // cas-wifi=3: stage 2, then stage 3 (below): WLAN_EN, PERST#, link training and the endpoint's id.
 // cas-wifi=4: stages 2 and 3, then stage 4: BAR0 placed and the chip's MHI/BHI registers read.
 // cas-wifi=5: stages 2-4, then stage 5: the endpoint's SMMU stream, bus mastering and MHI's first image load (PBL -> SBL).
+// cas-wifi=6: stage 5 behind SMMU page tables, then stage 6: MHI's contexts, M0 and the full image over BHIe (SBL -> AMSS).
 //
 // The addresses are UniXNU-alioth's (package/alioth_pcie.c, from gcc-kona.c and its own device tree); cas's live FDT has the
 // same qcom,pcie@1c00000 node, pads and SMMU. Only blocks that answer while the controller is collapsed are read: the clock
@@ -49,7 +50,7 @@ extern void IODelay(unsigned microseconds);
 char cas_wifi_short[3][48];
 volatile uint32_t cas_wifi_state[32];
 volatile int32_t cas_wifi_step;
-volatile uint32_t cas_wifi_s2[112];
+volatile uint32_t cas_wifi_s2[144];
 
 enum {
 	kGcc = 0x00100000, kTlmmNorth = 0x0f900000, kSmmu = 0x15000000, kParf = 0x01c00000, kPhy = 0x01c06000,
@@ -153,9 +154,11 @@ enum {
 static void s3_rows(void);
 static void s4_rows(void);
 static void s5_rows(void);
+static void s6_rows(void);
 
 static void s2_rows(void) {
 	const int step = cas_wifi_step, n = step >= 100 ? step - 100 : step;
+	if (n >= 24 || n <= -24) {s6_rows(); return;}
 	if (n >= 17 || n <= -17) {s5_rows(); return;}
 	if (n >= 15 || n <= -15) {s4_rows(); return;}
 	if (n >= 9 || n <= -9) {s3_rows(); return;}
@@ -258,7 +261,7 @@ static void s4_rows(void) {
 	    cas_wifi_s2[40], cas_wifi_s2[41]);
 }
 
-static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offset_t bar);
+static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offset_t bar, unsigned mode);
 
 static void stage4(vm_offset_t parf, vm_offset_t dbi, vm_offset_t atu, vm_offset_t conf, unsigned mode) {
 	s2_enter(15);
@@ -306,12 +309,12 @@ static void stage4(vm_offset_t parf, vm_offset_t dbi, vm_offset_t atu, vm_offset
 	cas_wifi_s2[40] = rd(bar, 0x48);
 	cas_wifi_s2[41] = rd(bar, 0x310c);
 	s2_done(16);
-	if (mode >= 5) stage5(parf, dbi, conf, bar);
+	if (mode >= 5) stage5(parf, dbi, conf, bar, mode);
 }
 
 // ---- stage 5 ----------------------------------------------------------------------------------------------------------
 // cas-wifi=5 runs stages 2-4 and then MHI's first image load, mhi_fw_load_bhi's order with fbc_download's SBL size: PBL takes
-// the first 512 KiB of amss20.bin (build/boot-progress/CasQca6390Sbl.c, from local.toml's qca6390_firmware) over BHI from a
+// the first 512 KiB of amss20.bin (build/boot-progress/amss20.bin, from local.toml's qca6390_firmware) over BHI from a
 // physically contiguous buffer below 4 GiB, and the stage watches BHI_STATUS and then the execution environment until PBL
 // reports SBL. Nothing is handed over past that: no BHIe vector table, no MHI rings, no MSI (its capability stays off, so the
 // endpoint raises no interrupt), and PBL only reads the buffer it is given.
@@ -357,8 +360,8 @@ enum {
 	kParfBdfToSidCfg = 0x2c00,
 };
 static const uint64_t kImagePa = 0xc0000000ull;
-extern const uint32_t cas_qca6390_sbl_size;
-extern const uint8_t cas_qca6390_sbl[];
+extern const uint32_t cas_qca6390_fw_size;
+extern const uint8_t cas_qca6390_fw[];
 
 static void s5_rows(void) {
 	const int step = cas_wifi_step;
@@ -466,7 +469,271 @@ static uint32_t bhi_load(vm_offset_t bar, uint32_t bhi, uint64_t pa) {
 	return raw;
 }
 
-static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offset_t bar) {
+// ---- stage 6 ----------------------------------------------------------------------------------------------------------
+// cas-wifi=6 runs stage 5 with two changes and then brings MHI up the way mhi_fw_load_handler and mhi_ready_state_transition
+// do for ath11k's QCA6390 (fbc_download, sbl_size and seg_len 512 KiB, ath11k_mhi_config_qca6390):
+//  - Step 18 places the whole amss20.bin at 0xc0000000 and, behind it in the same DDR, the BHIe vector table (0xc0500000, one
+//    {address, size} entry per 512 KiB), the 128 channel contexts (0xc0510000; channels 0/1 LOOPBACK on event ring 0, 20/21
+//    IPCR on ring 1, all disabled, burst mode off), the two event ring contexts (0xc0512000; ring 0 32 elements, MSI 1, ring 1
+//    256 elements, 1 ms moderation, MSI 2), the command context (0xc0513000) and the rings (0xc0520000 command, 128 elements;
+//    0xc0521000 and 0xc0522000 the event rings). All of it is zeroed first, mapped device memory like stage 5's image.
+//  - Step 24 (after the reset, before the doorbell) turns the bank from pass-through into stage 1 translation with one table
+//    of its own: level 1 at 0xc0600000, level 2 at 0xc0601000, three 2 MiB blocks mapping 0xc0000000..0xc05fffff to themselves
+//    (read/write, AF, MAIR attribute 0 = normal non-cacheable, the walks non-cacheable too), so the endpoint reaches those
+//    6 MiB and nothing else, not even its own tables. A stray access is a translation fault the bank records (SCTLR M, TRE,
+//    AFE, CFRE; no interrupt) and terminates. The BHI load of step 19 already goes through it.
+// After BHI success: 25 PBL's jump to SBL brings MHI to READY with MHICTRL.RESET clear (20 s), then mhi_init_mmio (context
+// array bases, control/data windows 0..4 GiB - 1, MHICFG NER 2 / NHWER 0) and each event ring's write pointer to its last
+// element with its doorbell, upper half first; 26 M0 in MHICTRL (2 s for MHISTATUS to follow; not reaching it is -26 but the
+// stage goes on); 27 the execution environment SBL (20 s); 28 BHIe: the table's address and size and a sequence number in the
+// doorbell, TXVECSTATUS polled 20 s for transfer complete; 29 the environment AMSS (20 s). The event rings are recycled as
+// mhi_process_ctrl_ev_ring does while waiting: the write pointer to just behind the context's read pointer, then its doorbell.
+// No MSI (the capability stays off), no channel is started, no command is sent.
+// Raw words: 112 MHISTATUS at READY | ms << 16, 113 CHDBOFF, 114 ERDBOFF, 115 MHICFG written back, 116 MHISTATUS after M0 |
+// ms << 16, 117 EE seen | ms << 16, 118 TXVECSTATUS, 119 its ms, 120 EE after BHIe | ms << 16, 121 MHISTATUS at the last
+// record, 122/123 the event ring contexts' read pointers, 124..131 ring 0's first 16 events, two a word, each event type << 8 |
+// dword0 bits 31:24 (0x20 state change, 0x40 EE: the new state or environment), 132 the bank's FSR, 133 FAR, 134 CBFRSYNRA,
+// 135 TLBSTATUS | polls << 16 after TLBIALL, 136 SCTLR read back, 137 TXVECSTATUS before the doorbell, 138 TCR, 139 TTBR0,
+// 140 the BHIe entries, 141 event rings recycled.
+//   W6 s<step> r<112> c<115> m<116> x<117>
+//   BIE t<118> m<119> a<120> e<121>
+//   MMU f<FSR> a<FAR> y<CBFRSYNRA> c<SCTLR> v<first events>
+// Steps: 24 tables in, 25 READY and MMIO, 26 M0, 27 SBL, 28 BHIe complete, 29 AMSS. -24 a table or bank register did not read
+// back or the TLB sync did not finish (the doorbell is then not rung), -25 no READY, SYSERR or a doorbell offset outside the
+// BAR's first 512 KiB, -26 no M0 in 2 s (or SYSERR: then the stage stops), -27 no SBL in 20 s, SYSERR or RDDM, -28 BHIe error,
+// no status in 20 s or a BHIe offset out of range, -29 no AMSS in 20 s.
+enum {
+	kMhiCfg = 0x10, kChDbOff = 0x18, kErDbOff = 0x20, kMhiCtrl = 0x38,
+	kBhieTxVecLow = 0x2c, kBhieTxVecHigh = 0x30, kBhieTxVecSize = 0x34, kBhieTxVecDb = 0x3c, kBhieTxVecStatus = 0x44,
+	kSegBytes = 0x80000, kVecAt = 0x500000, kChCtxAt = 0x510000, kEvCtxAt = 0x512000, kCmdCtxAt = 0x513000,
+	kCmdRingAt = 0x520000, kEvRing0At = 0x521000, kEvRing1At = 0x522000, kL1At = 0x600000, kL2At = 0x601000,
+	kWindowBytes = 0x602000, kCtx = 44,
+};
+static vm_offset_t s6_img, s6_win, s6_cb, s6_smmu_all;
+static uint32_t s6_erdb, s6_frsyn, s6_entries, s6_acked[2];
+
+static void s6_rows(void) {
+	const int step = cas_wifi_step;
+	snprintf(cas_wifi_short[0], 48, "W6 s%s%d r%x c%x m%x x%x", step >= 100 ? ">" : "", step >= 100 ? step - 100 : step,
+	    cas_wifi_s2[112], cas_wifi_s2[115], cas_wifi_s2[116], cas_wifi_s2[117]);
+	snprintf(cas_wifi_short[1], 48, "BIE t%x m%u a%x e%x", cas_wifi_s2[118], cas_wifi_s2[119], cas_wifi_s2[120],
+	    cas_wifi_s2[121]);
+	snprintf(cas_wifi_short[2], 48, "MMU f%x a%x y%x c%x v%x", cas_wifi_s2[132], cas_wifi_s2[133], cas_wifi_s2[134],
+	    cas_wifi_s2[136], cas_wifi_s2[124]);
+}
+
+static void put64(vm_offset_t base, uint32_t offset, uint64_t value) {
+	*(volatile uint32_t *)(base + offset) = (uint32_t)value;
+	*(volatile uint32_t *)(base + offset + 4) = (uint32_t)(value >> 32);
+}
+
+static bool s6_syserr(uint32_t status) {
+	return status != 0xffffffffu && ((status & 4u) || ((status >> 8) & 0xffu) == 0xffu);
+}
+
+static uint32_t s6_event(uint32_t at) {
+	return ((rd(s6_img, at + 12) >> 16) & 0xffu) << 8 | rd(s6_img, at + 8) >> 24;
+}
+
+static void s6_snap(void) {
+	if (!s6_img) return;
+	if (s6_win) cas_wifi_s2[121] = rd(s6_win, kMhiStatus);
+	cas_wifi_s2[122] = rd(s6_img, kEvCtxAt + 28); cas_wifi_s2[123] = rd(s6_img, kEvCtxAt + kCtx + 28);
+	for (unsigned i = 0; i < 8; ++i) cas_wifi_s2[124 + i] = s6_event(kEvRing0At + 32 * i) | s6_event(kEvRing0At + 32 * i + 16) << 16;
+	if (s6_cb) {cas_wifi_s2[132] = rd(s6_cb, 0x58); cas_wifi_s2[133] = rd(s6_cb, 0x60); cas_wifi_s2[134] = rd(s6_smmu_all, s6_frsyn);}
+}
+
+static void s6_done(int step, uint32_t bhi) {
+	s6_snap();
+	s5_done(step, s6_win, bhi);
+}
+
+static void s6_enter(int step) {
+	cas_wifi_step = 100 + step;
+	s2_rows();
+}
+
+// mhi_recycle_ev_ring_element for every event the device posted: the ring's write pointer just behind its read pointer.
+static void s6_ack(void) {
+	if (!s6_erdb) return;
+	for (unsigned r = 0; r < 2; ++r) {
+		const uint32_t ctx = kEvCtxAt + kCtx * r, base = rd(s6_img, ctx + 12), len = rd(s6_img, ctx + 20),
+		    rp = rd(s6_img, ctx + 28);
+		if (rp == s6_acked[r] || rd(s6_img, ctx + 32) || rp < base || rp >= base + len) continue;
+		s6_acked[r] = rp;
+		const uint32_t wp = rp == base ? base + len - 16 : rp - 16;
+		put64(s6_img, ctx + 36, wp);
+		__asm__ volatile("dsb sy" ::: "memory");
+		wr(s6_win, s6_erdb + 8 * r + 4, 0);
+		wr(s6_win, s6_erdb + 8 * r, wp);
+		++cas_wifi_s2[141];
+	}
+}
+
+static void s6_idle(unsigned ms) {
+	for (unsigned i = 0; i < ms; ++i) {s6_ack(); IOSleep(1);}
+}
+
+// Step 18's second half: everything MHI reads from the host, behind the image (mhi_init_dev_ctxt, mhi_alloc_bhie_table).
+static bool s6_place(vm_offset_t img) {
+	for (uint32_t at = kVecAt; at < kWindowBytes; at += 4) *(volatile uint32_t *)(img + at) = 0;
+	const uint32_t size = cas_qca6390_fw_size;
+	s6_entries = (size + kSegBytes - 1) / kSegBytes;
+	for (unsigned i = 0; i < s6_entries; ++i) {
+		const uint32_t left = size - i * kSegBytes;
+		put64(img, kVecAt + 16 * i, kImagePa + i * kSegBytes);
+		put64(img, kVecAt + 16 * i + 8, left < kSegBytes ? left : kSegBytes);
+	}
+	static const uint8_t channels[4] = {0, 1, 20, 21};
+	for (unsigned i = 0; i < 4; ++i) {
+		const uint32_t at = kChCtxAt + kCtx * channels[i];
+		*(volatile uint32_t *)(img + at) = 2u << 8;                            // CHSTATE disabled, BRSTMODE disable
+		*(volatile uint32_t *)(img + at + 4) = channels[i] & 1 ? 2 : 1;        // from / to the device
+		*(volatile uint32_t *)(img + at + 8) = i >> 1;                         // event ring
+	}
+	const uint32_t ring[2] = {kEvRing0At, kEvRing1At}, len[2] = {32 * 16, 256 * 16};
+	for (unsigned r = 0; r < 2; ++r) {
+		const uint32_t at = kEvCtxAt + kCtx * r;
+		*(volatile uint32_t *)(img + at) = r ? 1u << 16 : 0;                    // INTMODT ms
+		*(volatile uint32_t *)(img + at + 4) = 1;                              // MHI_ER_TYPE_VALID
+		*(volatile uint32_t *)(img + at + 8) = r + 1;                          // MSI vector
+		put64(img, at + 12, kImagePa + ring[r]);
+		put64(img, at + 20, len[r]);
+		put64(img, at + 28, kImagePa + ring[r]);
+		put64(img, at + 36, kImagePa + ring[r]);
+	}
+	put64(img, kCmdCtxAt + 12, kImagePa + kCmdRingAt);
+	put64(img, kCmdCtxAt + 20, 128 * 16);
+	put64(img, kCmdCtxAt + 28, kImagePa + kCmdRingAt);
+	put64(img, kCmdCtxAt + 36, kImagePa + kCmdRingAt);
+	__asm__ volatile("dsb sy" ::: "memory");
+	cas_wifi_s2[140] = s6_entries;
+	s6_img = img;
+	return s6_entries && rd(img, kVecAt + 16 * (s6_entries - 1) + 8) == size - (s6_entries - 1) * kSegBytes &&
+	    rd(img, kEvCtxAt + kCtx + 20) == 256 * 16 && rd(img, kCmdCtxAt + 12) == (uint32_t)(kImagePa + kCmdRingAt);
+}
+
+// Step 24, arm_smmu_init_context_bank's stage 1 fields for an AArch64-format bank: TCR2 (PASize 32 bits), TTBR0 with ASID
+// 0, TTBR1 0, MAIR0, TCR (T0SZ 32: the walk starts at level 1; 4 KiB granule; T1SZ 32 with EPD1), TLBIALL and TLBSYNC, then
+// SCTLR. The tables are written and read back first.
+static bool s6_tables(vm_offset_t img, vm_offset_t cb, vm_offset_t smmu_all, unsigned bank) {
+	s2_enter(24);
+	s6_cb = cb; s6_smmu_all = smmu_all; s6_frsyn = 4096 + 0x400 + 4 * bank;
+	const uint32_t l1 = (uint32_t)(kImagePa + kL2At) | 3u;
+	put64(img, kL1At + 8 * 3, l1);
+	for (unsigned i = 0; i < 3; ++i) put64(img, kL2At + 8 * i, (uint32_t)(kImagePa + i * 0x200000u) | 0x441u);
+	__asm__ volatile("dsb sy" ::: "memory");
+	bool ok = rd(img, kL1At + 24) == l1 && rd(img, kL1At + 28) == 0;
+	for (unsigned i = 0; i < 3; ++i) ok = ok && rd(img, kL2At + 8 * i) == ((uint32_t)(kImagePa + i * 0x200000u) | 0x441u);
+	wr(cb, 0, 0);
+	wr(cb, 0x10, 0);                                                            // TCR2
+	wr(cb, 0x20, (uint32_t)(kImagePa + kL1At)); wr(cb, 0x24, 0);               // TTBR0
+	wr(cb, 0x28, 0); wr(cb, 0x2c, 0);                                           // TTBR1
+	wr(cb, 0x38, 0x44u); wr(cb, 0x3c, 0);                                       // MAIR0/1: attribute 0 normal non-cacheable
+	wr(cb, 0x30, 0x00a00020u);                                                  // TCR
+	wr(cb, 0x58, rd(cb, 0x58));                                                 // FSR, write-one-to-clear
+	wr(cb, 0x618, 0);                                                           // TLBIALL
+	wr(cb, 0x7f0, 0);                                                           // TLBSYNC
+	unsigned polls = 0;
+	for (; polls < 1000 && (rd(cb, 0x7f4) & 1u); ++polls) IODelay(1);
+	cas_wifi_s2[135] = rd(cb, 0x7f4) | polls << 16;
+	cas_wifi_s2[138] = rd(cb, 0x30); cas_wifi_s2[139] = rd(cb, 0x20);
+	ok = ok && polls < 1000 && cas_wifi_s2[138] == 0x00a00020u && cas_wifi_s2[139] == (uint32_t)(kImagePa + kL1At);
+	if (ok) wr(cb, 0, 0x27u);                                                   // M, TRE, AFE, CFRE
+	cas_wifi_s2[136] = rd(cb, 0);
+	ok = ok && cas_wifi_s2[136] == 0x27u;
+	s5_done(ok ? 24 : -24, 0, 0);
+	return ok;
+}
+
+static void stage6(vm_offset_t win, uint32_t bhi, uint32_t bhie) {
+	s6_win = win;
+	s2_enter(25);
+	unsigned ms = 0;
+	uint32_t status = 0;
+	for (; ms < 20000; ++ms) {
+		status = rd(win, kMhiStatus);
+		if (s6_syserr(status) || (status != 0xffffffffu && (status & 1u) && !(rd(win, kMhiCtrl) & 2u))) break;
+		IOSleep(1);
+	}
+	cas_wifi_s2[112] = (status & 0xffffu) | (ms < 0xffff ? ms : 0xffff) << 16;
+	if (ms == 20000 || s6_syserr(status)) {s6_done(-25, bhi); return;}
+	const uint32_t chdb = rd(win, kChDbOff), erdb = rd(win, kErDbOff);
+	cas_wifi_s2[113] = chdb; cas_wifi_s2[114] = erdb;
+	if (erdb < 0x100 || erdb + 16 > 0x80000 || (erdb & 7)) {s6_done(-25, bhi); return;}
+	wr(win, kMhiCfg, (rd(win, kMhiCfg) & 0xffffu) | 2u << 16);                 // NER 2, NHWER 0
+	cas_wifi_s2[115] = rd(win, kMhiCfg);
+	const uint32_t mmio[14][2] = {
+		{0x5c, 0}, {0x58, (uint32_t)(kImagePa + kChCtxAt)}, {0x64, 0}, {0x60, (uint32_t)(kImagePa + kEvCtxAt)},
+		{0x6c, 0}, {0x68, (uint32_t)(kImagePa + kCmdCtxAt)}, {0x84, 0}, {0x80, 0}, {0x9c, 0}, {0x98, 0},
+		{0x8c, 0}, {0x88, 0xffffffffu}, {0xa4, 0}, {0xa0, 0xffffffffu},
+	};
+	bool ok = true;
+	for (unsigned i = 0; i < 14; ++i) {wr(win, mmio[i][0], mmio[i][1]); ok = ok && rd(win, mmio[i][0]) == mmio[i][1];}
+	if (!ok) {s6_done(-25, bhi); return;}
+	for (unsigned r = 0; r < 2; ++r) {
+		const uint32_t ctx = kEvCtxAt + kCtx * r, wp = rd(s6_img, ctx + 12) + rd(s6_img, ctx + 20) - 16;
+		put64(s6_img, ctx + 36, wp);
+		__asm__ volatile("dsb sy" ::: "memory");
+		wr(win, erdb + 8 * r + 4, 0);
+		wr(win, erdb + 8 * r, wp);
+		s6_acked[r] = rd(s6_img, ctx + 12);
+	}
+	s6_erdb = erdb;
+	s6_done(25, bhi);
+
+	s6_enter(26);
+	wr(win, kMhiCtrl, (rd(win, kMhiCtrl) & ~0xff02u) | 2u << 8);
+	for (ms = 0; ms < 2000; ++ms) {
+		status = rd(win, kMhiStatus);
+		if (s6_syserr(status) || (status != 0xffffffffu && ((status >> 8) & 0xffu) == 2)) break;
+		s6_ack(); IOSleep(1);
+	}
+	cas_wifi_s2[116] = (status & 0xffffu) | ms << 16;
+	if (s6_syserr(status)) {s6_done(-26, bhi); return;}
+	s6_done(ms < 2000 ? 26 : -26, bhi);
+
+	s6_enter(27);
+	uint32_t ee = 0;
+	for (ms = 0; ms < 20000; ++ms) {
+		ee = rd(win, bhi + kBhiExecEnv); status = rd(win, kMhiStatus);
+		if (s6_syserr(status) || (ee >= 1 && ee <= 3)) break;
+		s6_ack(); IOSleep(1);
+	}
+	cas_wifi_s2[117] = (ee & 0xffffu) | (ms < 0xffff ? ms : 0xffff) << 16;
+	if (ee == 2) {s6_done(29, bhi); return;}
+	if (ee != 1 || s6_syserr(status)) {s6_done(-27, bhi); return;}
+	s6_done(27, bhi);
+
+	s6_enter(28);
+	if (bhie < 0x100 || bhie + kBhieTxVecStatus + 4 > 0x80000 || (bhie & 3)) {s6_done(-28, bhi); return;}
+	const uint32_t seq = 0x0e5ca5u;
+	cas_wifi_s2[137] = rd(win, bhie + kBhieTxVecStatus);
+	wr(win, bhie + kBhieTxVecHigh, 0);
+	wr(win, bhie + kBhieTxVecLow, (uint32_t)(kImagePa + kVecAt));
+	wr(win, bhie + kBhieTxVecSize, 16 * s6_entries);
+	wr(win, bhie + kBhieTxVecDb, (rd(win, bhie + kBhieTxVecDb) & ~0x3fffffffu) | seq);
+	uint32_t tx = 0;
+	for (ms = 0; ms < 20000; ++ms) {
+		tx = rd(win, bhie + kBhieTxVecStatus); status = rd(win, kMhiStatus);
+		if (s6_syserr(status) || (tx != 0xffffffffu && (tx >> 30 == 2 || tx >> 30 == 3))) break;
+		s6_ack(); IOSleep(1);
+	}
+	cas_wifi_s2[118] = tx; cas_wifi_s2[119] = ms;
+	if (ms == 20000 || tx >> 30 != 2 || s6_syserr(status)) {s6_done(-28, bhi); return;}
+	s6_done(28, bhi);
+
+	s6_enter(29);
+	for (ms = 0; ms < 20000; ++ms) {
+		ee = rd(win, bhi + kBhiExecEnv); status = rd(win, kMhiStatus);
+		if (s6_syserr(status) || ee == 2 || ee == 3) break;
+		s6_ack(); IOSleep(1);
+	}
+	cas_wifi_s2[120] = (ee & 0xffffu) | (ms < 0xffff ? ms : 0xffff) << 16;
+	s6_done(ee == 2 && !s6_syserr(status) ? 29 : -29, bhi);
+}
+
+static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offset_t bar, unsigned mode) {
 	const uint32_t bhi = cas_wifi_s2[35];
 	cas_wifi_s2[57] = rd(parf, kParfBdfToSidCfg);
 	// PARF's BDF-to-SID lookup is on (BDF_TO_SID_CFG bit 0 BYPASS reads 0) with an empty table, which Linux never leaves it
@@ -546,16 +813,20 @@ static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offse
 
 	s2_enter(18);
 	const uint64_t pa = kImagePa;
-	const vm_offset_t image = cas_qca6390_sbl_size == kSblBytes ? ml_io_map(kImagePa, kSblBytes) : 0;
-	cas_wifi_s2[47] = (uint32_t)pa; cas_wifi_s2[59] = (uint32_t)(pa >> 32); cas_wifi_s2[48] = cas_qca6390_sbl_size;
+	// Stage 5 places the first 512 KiB, stage 6 the whole file and behind it what MHI reads from the host (s6_place).
+	const uint32_t size = cas_qca6390_fw_size, words_placed = (mode >= 6 ? size : kSblBytes) / 4;
+	const vm_offset_t image = size >= kSblBytes && size <= kVecAt && !(size & 3) ?
+	    ml_io_map(kImagePa, mode >= 6 ? kWindowBytes : kSblBytes) : 0;
+	cas_wifi_s2[47] = (uint32_t)pa; cas_wifi_s2[59] = (uint32_t)(pa >> 32); cas_wifi_s2[48] = size;
 	if (!image) {s5_done(-18, bar, 0); return;}
 	cas_wifi_s2[66] = 1;
-	const uint32_t *words = (const uint32_t *)cas_qca6390_sbl;
-	for (unsigned i = 0; i < kSblBytes / 4; ++i) *(volatile uint32_t *)(image + 4 * i) = words[i];
+	const uint32_t *words = (const uint32_t *)cas_qca6390_fw;
+	for (unsigned i = 0; i < words_placed; ++i) *(volatile uint32_t *)(image + 4 * i) = words[i];
 	__asm__ volatile("dsb sy" ::: "memory");
 	unsigned bad = 0;
-	while (bad < kSblBytes / 4 && rd(image, 4 * bad) == words[bad]) ++bad;
-	if (bad < kSblBytes / 4) {cas_wifi_s2[67] = bad; s5_done(-18, bar, 0); return;}
+	while (bad < words_placed && rd(image, 4 * bad) == words[bad]) ++bad;
+	if (bad < words_placed) {cas_wifi_s2[67] = bad; s5_done(-18, bar, 0); return;}
+	if (mode >= 6 && !s6_place(image)) {cas_wifi_s2[67] = 0xffffffffu; s5_done(-18, bar, 0); return;}
 	cas_wifi_s2[66] = 3;
 	wr(dbi, 0x8bc, rd(dbi, 0x8bc) | 1u);
 	wr(dbi, 0x04, (rd(dbi, 0x04) & 0xffffu) | 0x6u);                             // root port: memory, bus master
@@ -600,6 +871,8 @@ static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offse
 		if (rd(cb, 0) != 0 || !chip_sw_reset(win, bar, conf, bhi)) {s5_done(-23, bar, bhi); return;}
 	}
 
+	if (mode >= 6 && !s6_tables(image, cb, smmu_all, bank)) return;
+
 	s2_enter(19);
 	const uint32_t ee = rd(bar, bhi + kBhiExecEnv), state = (rd(bar, kMhiStatus) >> 8) & 0xff;
 	if (ee != 0 || state == 0xff) {s5_done(-19, bar, bhi); return;}
@@ -612,14 +885,16 @@ static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offse
 	for (unsigned i = 0; i < 20; ++i) cas_wifi_s2[84 + i] = chip_rd(win, 0x1403d58 + 4 * i);
 	const int bhi_step = cas_wifi_s2[53] == 20000 ? -21 : raw >> 30 == 3 ? -20 : 20;
 	s5_done(bhi_step, bar, bhi);
-	if (bhi_step == 20) {
+	if (bhi_step == 20 && mode >= 6) stage6(win, bhi, cas_wifi_s2[36]);
+	else if (bhi_step == 20) {
 		unsigned wait = 0;
 		for (; wait < 3000 && rd(bar, bhi + kBhiExecEnv) == 0; ++wait) IOSleep(1);
 		s5_done(rd(bar, bhi + kBhiExecEnv) == 1 ? 21 : -22, bar, bhi);
 	}
 	// Whatever the outcome, 10 s later: the BHI and MHI state, and whether the endpoint still decodes its BAR (its command
 	// register and BAR0 through the configuration window), the root port's link status and PARF's LTSSM word.
-	IOSleep(10000);
+	if (mode >= 6) s6_idle(10000); else IOSleep(10000);
+	s6_snap();
 	cas_wifi_s2[71] = rd(conf, 0x04); cas_wifi_s2[72] = rd(conf, 0x10);
 	cas_wifi_s2[73] = rd(dbi, 0x80); cas_wifi_s2[74] = rd(parf, 0x1b0);
 	s5_done(cas_wifi_step, bar, bhi);
@@ -765,7 +1040,7 @@ static void stage2(void *argument, int result) {
 
 void cas_wifi_probe(void) {
 	unsigned mode = 0;
-	if (!PE_parse_boot_argn("cas-wifi", &mode, sizeof(mode)) || mode < 1 || mode > 5) return;
+	if (!PE_parse_boot_argn("cas-wifi", &mode, sizeof(mode)) || mode < 1 || mode > 6) return;
 
 	gcc = ml_io_map(kGcc, 0x100000);
 	tlmm = ml_io_map(kTlmmNorth, 0x80000);
