@@ -494,7 +494,7 @@ static uint32_t bhi_load(vm_offset_t bar, uint32_t bhi, uint64_t pa) {
 // record, 122/123 the event ring contexts' read pointers, 124..131 ring 0's first 16 events, two a word, each event type << 8 |
 // dword0 bits 31:24 (0x20 state change, 0x40 EE: the new state or environment), 132 the bank's FSR, 133 FAR, 134 CBFRSYNRA,
 // 135 TLBSTATUS | polls << 16 after TLBIALL, 136 SCTLR read back, 137 TXVECSTATUS before the doorbell, 138 TCR, 139 TTBR0,
-// 140 the BHIe entries, 141 event rings recycled.
+// 140 the BHIe entries, 141 event rings recycled, 142/143 step 18's progress (see there).
 //   W6 s<step> r<112> c<115> m<116> x<117>
 //   BIE t<118> m<119> a<120> e<121>
 //   MMU f<FSR> a<FAR> y<CBFRSYNRA> c<SCTLR> v<first events>
@@ -574,9 +574,9 @@ static void s6_idle(unsigned ms) {
 	for (unsigned i = 0; i < ms; ++i) {s6_ack(); IOSleep(1);}
 }
 
-// Step 18's second half: everything MHI reads from the host, behind the image (mhi_init_dev_ctxt, mhi_alloc_bhie_table).
+// Step 18's second half, on the zeroed area behind the image: everything MHI reads from the host (mhi_init_dev_ctxt,
+// mhi_alloc_bhie_table).
 static bool s6_place(vm_offset_t img) {
-	for (uint32_t at = kVecAt; at < kWindowBytes; at += 4) *(volatile uint32_t *)(img + at) = 0;
 	const uint32_t size = cas_qca6390_fw_size;
 	s6_entries = (size + kSegBytes - 1) / kSegBytes;
 	for (unsigned i = 0; i < s6_entries; ++i) {
@@ -814,19 +814,44 @@ static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offse
 	s2_enter(18);
 	const uint64_t pa = kImagePa;
 	// Stage 5 places the first 512 KiB, stage 6 the whole file and behind it what MHI reads from the host (s6_place).
-	const uint32_t size = cas_qca6390_fw_size, words_placed = (mode >= 6 ? size : kSblBytes) / 4;
-	const vm_offset_t image = size >= kSblBytes && size <= kVecAt && !(size & 3) ?
-	    ml_io_map(kImagePa, mode >= 6 ? kWindowBytes : kSblBytes) : 0;
+	// wifi-006 stopped the whole phone within a second of this step with the full window, where stage 5's 512 KiB had always
+	// gone through, so stage 6 does it in 512 KiB pieces, each followed by 2.1 s (the log's period): word 142 the phase
+	// (0x10 reading the embedded image, 0x11 read, 0x12 mapped, 2 copied and read back, 3 zeroed, 4 contexts placed), 143
+	// its byte offset (0x11: the image's word sum).
+	const uint32_t size = cas_qca6390_fw_size, bytes_placed = mode >= 6 ? size : kSblBytes;
+	const uint32_t *words = (const uint32_t *)cas_qca6390_fw;
+	const unsigned pace = mode >= 6 ? 2100 : 0;
 	cas_wifi_s2[47] = (uint32_t)pa; cas_wifi_s2[59] = (uint32_t)(pa >> 32); cas_wifi_s2[48] = size;
+	if (size < kSblBytes || size > kVecAt || (size & 3)) {s5_done(-18, bar, 0); return;}
+	if (pace) {
+		cas_wifi_s2[142] = 0x10; IOSleep(pace);
+		uint32_t sum = 0;
+		for (unsigned i = 0; i < size / 4; ++i) sum += words[i];
+		cas_wifi_s2[143] = sum; cas_wifi_s2[142] = 0x11; IOSleep(pace);
+	}
+	const vm_offset_t image = ml_io_map(kImagePa, mode >= 6 ? kWindowBytes : kSblBytes);
 	if (!image) {s5_done(-18, bar, 0); return;}
 	cas_wifi_s2[66] = 1;
-	const uint32_t *words = (const uint32_t *)cas_qca6390_fw;
-	for (unsigned i = 0; i < words_placed; ++i) *(volatile uint32_t *)(image + 4 * i) = words[i];
-	__asm__ volatile("dsb sy" ::: "memory");
-	unsigned bad = 0;
-	while (bad < words_placed && rd(image, 4 * bad) == words[bad]) ++bad;
-	if (bad < words_placed) {cas_wifi_s2[67] = bad; s5_done(-18, bar, 0); return;}
-	if (mode >= 6 && !s6_place(image)) {cas_wifi_s2[67] = 0xffffffffu; s5_done(-18, bar, 0); return;}
+	if (pace) {cas_wifi_s2[142] = 0x12; IOSleep(pace);}
+	for (uint32_t at = 0; at < bytes_placed; at += kSblBytes) {
+		const uint32_t end = bytes_placed - at < kSblBytes ? bytes_placed : at + kSblBytes;
+		for (uint32_t i = at / 4; i < end / 4; ++i) *(volatile uint32_t *)(image + 4 * i) = words[i];
+		__asm__ volatile("dsb sy" ::: "memory");
+		unsigned bad = at / 4;
+		while (bad < end / 4 && rd(image, 4 * bad) == words[bad]) ++bad;
+		if (bad < end / 4) {cas_wifi_s2[67] = bad; s5_done(-18, bar, 0); return;}
+		if (pace) {cas_wifi_s2[143] = end; cas_wifi_s2[142] = 2; IOSleep(pace);}
+	}
+	if (mode >= 6) {
+		for (uint32_t at = kVecAt; at < kWindowBytes; at += kSblBytes) {
+			const uint32_t end = kWindowBytes - at < kSblBytes ? kWindowBytes : at + kSblBytes;
+			for (uint32_t i = at; i < end; i += 4) *(volatile uint32_t *)(image + i) = 0;
+			__asm__ volatile("dsb sy" ::: "memory");
+			cas_wifi_s2[143] = end; cas_wifi_s2[142] = 3; IOSleep(pace);
+		}
+		if (!s6_place(image)) {cas_wifi_s2[67] = 0xffffffffu; s5_done(-18, bar, 0); return;}
+		cas_wifi_s2[142] = 4;
+	}
 	cas_wifi_s2[66] = 3;
 	wr(dbi, 0x8bc, rd(dbi, 0x8bc) | 1u);
 	wr(dbi, 0x04, (rd(dbi, 0x04) & 0xffffu) | 0x6u);                             // root port: memory, bus master
