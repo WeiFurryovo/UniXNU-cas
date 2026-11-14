@@ -7,6 +7,7 @@
 // 1.2 V, the live FDT's vreg-0p9/vreg-1p8 of qcom,pcie@1c00000) are the UFS PHY's (ufsphy_mem vdda-phy/vdda-pll), which runs.
 // cas-wifi=3: stage 2, then stage 3 (below): WLAN_EN, PERST#, link training and the endpoint's id.
 // cas-wifi=4: stages 2 and 3, then stage 4: BAR0 placed and the chip's MHI/BHI registers read.
+// cas-wifi=5: stages 2-4, then stage 5: the endpoint's SMMU stream, bus mastering and MHI's first image load (PBL -> SBL).
 //
 // The addresses are UniXNU-alioth's (package/alioth_pcie.c, from gcc-kona.c and its own device tree); cas's live FDT has the
 // same qcom,pcie@1c00000 node, pads and SMMU. Only blocks that answer while the controller is collapsed are read: the clock
@@ -48,7 +49,7 @@ extern void IODelay(unsigned microseconds);
 char cas_wifi_short[3][48];
 volatile uint32_t cas_wifi_state[32];
 volatile int32_t cas_wifi_step;
-volatile uint32_t cas_wifi_s2[48];
+volatile uint32_t cas_wifi_s2[64];
 
 enum {
 	kGcc = 0x00100000, kTlmmNorth = 0x0f900000, kSmmu = 0x15000000, kParf = 0x01c00000, kPhy = 0x01c06000,
@@ -151,9 +152,11 @@ enum {
 
 static void s3_rows(void);
 static void s4_rows(void);
+static void s5_rows(void);
 
 static void s2_rows(void) {
 	const int step = cas_wifi_step, n = step >= 100 ? step - 100 : step;
+	if (n >= 17 || n <= -17) {s5_rows(); return;}
 	if (n >= 15 || n <= -15) {s4_rows(); return;}
 	if (n >= 9 || n <= -9) {s3_rows(); return;}
 	snprintf(cas_wifi_short[0], 48, "W2 s%s%d g%x o%x m%x k%x", step >= 100 ? ">" : "", step >= 100 ? step - 100 : step,
@@ -255,7 +258,9 @@ static void s4_rows(void) {
 	    cas_wifi_s2[40], cas_wifi_s2[41]);
 }
 
-static void stage4(vm_offset_t dbi, vm_offset_t atu, vm_offset_t conf) {
+static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offset_t bar);
+
+static void stage4(vm_offset_t parf, vm_offset_t dbi, vm_offset_t atu, vm_offset_t conf, unsigned mode) {
 	s2_enter(15);
 	wr(conf, 0x10, 0xffffffffu);
 	wr(conf, 0x14, 0xffffffffu);
@@ -301,6 +306,135 @@ static void stage4(vm_offset_t dbi, vm_offset_t atu, vm_offset_t conf) {
 	cas_wifi_s2[40] = rd(bar, 0x48);
 	cas_wifi_s2[41] = rd(bar, 0x310c);
 	s2_done(16);
+	if (mode >= 5) stage5(parf, dbi, conf, bar);
+}
+
+// ---- stage 5 ----------------------------------------------------------------------------------------------------------
+// cas-wifi=5 runs stages 2-4 and then MHI's first image load, mhi_fw_load_bhi's order with fbc_download's SBL size: PBL takes
+// the first 512 KiB of amss20.bin (build/boot-progress/CasQca6390Sbl.c, from local.toml's qca6390_firmware) over BHI from a
+// physically contiguous buffer below 4 GiB, and the stage watches BHI_STATUS and then the execution environment until PBL
+// reports SBL. Nothing is handed over past that: no BHIe vector table, no MHI rings, no MSI (its capability stays off, so the
+// endpoint raises no interrupt), and PBL only reads the buffer it is given.
+// The endpoint's DMA goes through apps_smmu, which faults a stream no SMR matches (sCR0.USFCFG, set on this board). PARF's
+// BDF-to-SID translation is left in its reset bypass, so the stream id the endpoint arrives with is not certain: one SMR
+// covers both PCIe0 ids (0x1c00 the root port's, 0x1c01 the endpoint's in the iommu-map) with S2CR BYPASS, alioth's rule for
+// a free slot (SMR invalid and S2CR not TRANSLATE: this SMMU has qcom,skip-init, so idle slots are BYPASS or FAULT), S2CR
+// written and read back before the SMR publishes the match. A valid SMR already matching either id stops the stage. GFSR
+// and GFSYNR0/1 are recorded after each step: an unmatched stream would show there with its id.
+// Rows once the stage is under way:
+//   W5 s<step> k<SMR slot> r<SMR>/<S2CR> g<GFSR before>/<now> y<GFSYNR1>
+//   BHI a<image PA> t<BHI_STATUS> e<BHI_ERRCODE> x<EE> m<ms to status>     t: bits 31:30 2 = success, 3 = error
+//   MH s<MHISTATUS> c<endpoint command> o<root port command> d<PARF BDF_TO_SID_CFG> q<ERRDBG1>
+// Steps: 17 stream matched, 18 image placed and bus mastering on, 19 doorbell rung, 20 BHI success, 21 PBL reports SBL.
+// -17 no free slot, a conflicting SMR or extended stream ids, -18 no image or no buffer below 4 GiB, -19 the endpoint is
+// not in PBL, -20 BHI reported an error, -21 no BHI status in 5 s, -22 success but no SBL in 3 s.
+enum {
+	kSblBytes = 512 * 1024, kSmrValid = 1u << 31, kS2crBypass = 1u << 16, kS2crTypeMask = 3u << 16,
+	kBhiImgAddrLow = 0x08, kBhiImgAddrHigh = 0x0c, kBhiImgSize = 0x10, kBhiImgTxDb = 0x18, kBhiIntVec = 0x20,
+	kBhiExecEnv = 0x28, kBhiStatus = 0x2c, kBhiErrCode = 0x30, kBhiErrDbg1 = 0x34, kMhiStatus = 0x48,
+	kParfBdfToSidCfg = 0x2c00,
+};
+extern const uint32_t cas_qca6390_sbl_size;
+extern const uint8_t cas_qca6390_sbl[];
+extern void *IOMallocContiguous(vm_size_t size, vm_size_t alignment, uint64_t *physicalAddress);
+extern void *memcpy(void *, const void *, size_t);
+
+static void s5_rows(void) {
+	const int step = cas_wifi_step;
+	snprintf(cas_wifi_short[0], 48, "W5 s%s%d k%u r%x/%x g%x/%x y%x", step >= 100 ? ">" : "", step >= 100 ? step - 100 : step,
+	    cas_wifi_s2[42], cas_wifi_s2[43], cas_wifi_s2[44], cas_wifi_s2[45], cas_wifi_s2[46], cas_wifi_s2[55]);
+	snprintf(cas_wifi_short[1], 48, "BHI a%x t%x e%x x%x m%u", cas_wifi_s2[47], cas_wifi_s2[49], cas_wifi_s2[50],
+	    cas_wifi_s2[51], cas_wifi_s2[53]);
+	snprintf(cas_wifi_short[2], 48, "MH s%x c%x o%x d%x q%x", cas_wifi_s2[52], cas_wifi_s2[56], cas_wifi_s2[58],
+	    cas_wifi_s2[57], cas_wifi_s2[61]);
+}
+
+static void s5_done(int step, vm_offset_t bar, uint32_t bhi) {
+	cas_wifi_s2[46] = rd(smmu, 0x48); cas_wifi_s2[54] = rd(smmu, 0x50); cas_wifi_s2[55] = rd(smmu, 0x54);
+	if (bhi) {
+		cas_wifi_s2[49] = rd(bar, bhi + kBhiStatus); cas_wifi_s2[50] = rd(bar, bhi + kBhiErrCode);
+		cas_wifi_s2[51] = rd(bar, bhi + kBhiExecEnv); cas_wifi_s2[61] = rd(bar, bhi + kBhiErrDbg1);
+		cas_wifi_s2[52] = rd(bar, kMhiStatus);
+	}
+	s2_done(step);
+}
+
+static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offset_t bar) {
+	const uint32_t bhi = cas_wifi_s2[35];
+	cas_wifi_s2[57] = rd(parf, kParfBdfToSidCfg);
+	cas_wifi_s2[45] = rd(smmu, 0x48);
+	cas_wifi_s2[42] = 0xff;
+
+	s2_enter(17);
+	const uint32_t scr0 = rd(smmu, 0), count = rd(smmu, 0x20) & 0xff;
+	if (scr0 & (1u << 3) || !count || count > 128 || bhi < 0x40 || bhi > 0x3000 || (bhi & 3)) {s5_done(-17, bar, 0); return;}
+	unsigned slot = 0xff;
+	for (unsigned i = 0; i < count; ++i) {
+		const uint32_t smr = rd(smmu, 0x800 + 4 * i), s2cr = rd(smmu, 0xc00 + 4 * i);
+		if (smr & kSmrValid) {
+			// Bit 0 is the one this SMR leaves free, so a valid SMR matching either id overlaps it.
+			if (((smr ^ kStreamWlan0) & 0x7fffu & ~((smr >> 16) & 0x7fffu) & ~1u) == 0) {cas_wifi_s2[42] = 0x100 | i; slot = 0xfe; break;}
+			continue;
+		}
+		if (slot == 0xff && (s2cr & kS2crTypeMask) != 0) slot = i;
+	}
+	if (slot >= 0xfe) {s5_done(-17, bar, 0); return;}
+	wr(smmu, 0xc00 + 4 * slot, kS2crBypass);
+	cas_wifi_s2[44] = rd(smmu, 0xc00 + 4 * slot);
+	if (cas_wifi_s2[44] != kS2crBypass) {cas_wifi_s2[42] = slot; s5_done(-17, bar, 0); return;}
+	const uint32_t smr = kSmrValid | (1u << 16) | kStreamWlan0;
+	wr(smmu, 0x800 + 4 * slot, smr);
+	cas_wifi_s2[42] = slot; cas_wifi_s2[43] = rd(smmu, 0x800 + 4 * slot);
+	if (cas_wifi_s2[43] != smr) {s5_done(-17, bar, 0); return;}
+	s5_done(17, bar, 0);
+
+	// Cacheable memory, cleaned to the point of coherency, so the endpoint reads the image whether or not the bus snoops.
+	s2_enter(18);
+	uint64_t pa = 0;
+	uint8_t *image = cas_qca6390_sbl_size == kSblBytes ? IOMallocContiguous(kSblBytes, 0x1000, &pa) : NULL;
+	cas_wifi_s2[47] = (uint32_t)pa; cas_wifi_s2[59] = (uint32_t)(pa >> 32); cas_wifi_s2[48] = cas_qca6390_sbl_size;
+	if (!image || !pa || pa + kSblBytes > 0x100000000ull) {s5_done(-18, bar, 0); return;}
+	memcpy(image, cas_qca6390_sbl, kSblBytes);
+	for (uintptr_t line = (uintptr_t)image; line < (uintptr_t)image + kSblBytes; line += 64)
+		__asm__ volatile("dc cvac, %0" :: "r"(line) : "memory");
+	__asm__ volatile("dsb sy" ::: "memory");
+	wr(dbi, 0x8bc, rd(dbi, 0x8bc) | 1u);
+	wr(dbi, 0x04, (rd(dbi, 0x04) & 0xffffu) | 0x6u);                             // root port: memory, bus master
+	wr(dbi, 0x8bc, rd(dbi, 0x8bc) & ~1u);
+	wr(conf, 0x04, (rd(conf, 0x04) & 0xffffu) | 0x6u);                          // endpoint: memory, bus master
+	cas_wifi_s2[56] = rd(conf, 0x04); cas_wifi_s2[58] = rd(dbi, 0x04);
+	if ((cas_wifi_s2[56] & 0x6u) != 0x6u || (cas_wifi_s2[58] & 0x6u) != 0x6u) {s5_done(-18, bar, 0); return;}
+	s5_done(18, bar, bhi);
+
+	s2_enter(19);
+	const uint32_t ee = rd(bar, bhi + kBhiExecEnv), state = (rd(bar, kMhiStatus) >> 8) & 0xff;
+	if (ee != 0 || state == 0xff) {s5_done(-19, bar, bhi); return;}
+	wr(bar, bhi + kBhiIntVec, 0);
+	wr(bar, bhi + kBhiStatus, 0);
+	wr(bar, bhi + kBhiImgAddrHigh, (uint32_t)(pa >> 32));
+	wr(bar, bhi + kBhiImgAddrLow, (uint32_t)pa);
+	wr(bar, bhi + kBhiImgSize, kSblBytes);
+	wr(bar, bhi + kBhiImgTxDb, (rd(bar, bhi + kBhiImgTxDb) & ~0x3fffffffu) | 0x0ca5cafeu);   // a nonzero session id
+	s5_done(19, bar, bhi);
+
+	unsigned ms = 0;
+	uint32_t status = 0;
+	for (; ms < 5000; ++ms) {
+		status = rd(bar, bhi + kBhiStatus) >> 30;
+		if (status) break;
+		IOSleep(1);
+	}
+	cas_wifi_s2[53] = ms;
+	if (status != 2) {s5_done(status == 3 ? -20 : -21, bar, bhi); return;}
+	s5_done(20, bar, bhi);
+
+	unsigned wait = 0;
+	for (; wait < 3000 && rd(bar, bhi + kBhiExecEnv) == 0; ++wait) IOSleep(1);
+	cas_wifi_s2[60] = wait;
+	s5_done(rd(bar, bhi + kBhiExecEnv) == 1 ? 21 : -22, bar, bhi);
+	// The state keeps moving after the stage ends (SBL waits for BHIe, then gives up): one more reading 10 s later.
+	IOSleep(10000);
+	s5_done(cas_wifi_step, bar, bhi);
 }
 
 static void stage3(vm_offset_t parf, unsigned mode) {
@@ -374,7 +508,7 @@ static void stage3(vm_offset_t parf, unsigned mode) {
 	cas_wifi_s2[17] = ms; cas_wifi_s2[18] = rd(dbi, kElbiStatus); cas_wifi_s2[19] = rd(dbi, kLinkStatus);
 	const bool qualcomm = (cas_wifi_s2[24] & 0xffff) == 0x17cb;
 	s2_done(qualcomm ? 14 : 13);
-	if (qualcomm && mode >= 4) stage4(dbi, atu, conf);
+	if (qualcomm && mode >= 4) stage4(parf, dbi, atu, conf, mode);
 }
 
 static void stage2(void *argument, int result) {
@@ -443,7 +577,7 @@ static void stage2(void *argument, int result) {
 
 void cas_wifi_probe(void) {
 	unsigned mode = 0;
-	if (!PE_parse_boot_argn("cas-wifi", &mode, sizeof(mode)) || mode < 1 || mode > 4) return;
+	if (!PE_parse_boot_argn("cas-wifi", &mode, sizeof(mode)) || mode < 1 || mode > 5) return;
 
 	gcc = ml_io_map(kGcc, 0x100000);
 	tlmm = ml_io_map(kTlmmNorth, 0x80000);

@@ -21,7 +21,7 @@ BLOCKS = 33
 # userdata on this board: LUN0, first LBA 0x2c0000, last 0x3b4b7fa (4096-byte LBAs). The log is its last 8192 blocks.
 PART_FIRST, PART_LAST, LOG_BLOCKS = 0x2c0000, 0x3b4b7fa, 8192
 LOG_FIRST = PART_LAST + 1 - LOG_BLOCKS
-HEADER = struct.Struct('<8sIIQQII32I48I')
+HEADER = struct.Struct('<8sIIQQII32I64I')
 
 
 def read_adb(serial, path):
@@ -60,7 +60,7 @@ def main():
         return 3
     fields = HEADER.unpack_from(data, 0)
     magic, version, sequence, uptime, first, msg_bytes, wifi_step = fields[:7]
-    wifi_state, wifi_s2 = fields[7:39], fields[39:87]
+    wifi_state, wifi_s2 = fields[7:39], fields[39:103]
     rows_at = HEADER.size
     rows = [text(data[rows_at + 48 * i:rows_at + 48 * (i + 1)]) for i in range(14)]
     lines = [f'version {version} sequence {sequence} uptime {uptime / 1e9:.1f} s first_lba {first:#x} msg_bytes {msg_bytes}',
