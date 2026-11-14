@@ -56,6 +56,12 @@ command += ['-DXNU_BOOT_PROGRESS=1', '-mgeneral-regs-only', '-Wall', '-Wextra', 
             '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(FONT.parent)]
 subprocess.run(command, cwd=record['directory'], check=True, timeout=120)
 (OUT / 'compile-command.json').write_text(json.dumps(command, indent=2) + '\n')
+# cas-wifi (WifiProbe.c): the Wi-Fi stage-1 reads, called from the banner thread; Mach-side code, BootProgressMin's flags.
+wifi_source = ROOT / 'kits/cas/WifiProbe.c'
+wifi_obj = OUT / 'WifiProbe.o'
+wifi_command = [str(wifi_source) if arg == str(SOURCE) else str(wifi_obj) if arg == str(obj) else arg for arg in command]
+assert wifi_command.count(str(wifi_source)) == 1 and wifi_command.count(str(wifi_obj)) == 1
+subprocess.run(wifi_command, cwd=record['directory'], check=True, timeout=120)
 
 # zzz-boot-progress.patch calls sheng_boot_watchdog_policy() after the owner Data mount (kern_exec.c). The sheng
 # implementation is used unchanged; it does nothing without its sheng-* boot arguments. It is BSD code, so it
@@ -101,7 +107,7 @@ subprocess.run(rtc_command, cwd=policy_record['directory'], check=True, timeout=
 # The archive is force-loaded, so everything its objects import must already be in the kernel or in the archive itself. Weak
 # imports (the touch driver's umi_touch_snapshot, linked from the display archive when touch is built) may be absent.
 KERNEL = ROOT.parent / 'kernel/kernel.macho'
-objects = (obj, policy_obj, prefs_obj, rtc_obj)
+objects = (obj, policy_obj, prefs_obj, rtc_obj, wifi_obj)
 undefined = sorted({line.split()[-1] for o in objects
                     for line in subprocess.run([NM, '-m', '-u', str(o)], capture_output=True, text=True,
                                                check=True).stdout.splitlines() if line.strip() and ' weak ' not in line})
@@ -127,6 +133,7 @@ subprocess.run([AR, 'rcs', str(archive), *map(str, objects)], check=True, timeou
     'watchdog_policy_sha256': hashlib.sha256(policy_source.read_bytes()).hexdigest(),
     'ca_prefs_sha256': hashlib.sha256(prefs_source.read_bytes()).hexdigest(),
     'cas_rtc_sha256': hashlib.sha256(rtc_source.read_bytes()).hexdigest(),
+    'wifi_probe_sha256': hashlib.sha256(wifi_source.read_bytes()).hexdigest(),
     'ca_prefs_merge_sha256': hashlib.sha256((ROOT / 'kits/cas/CaPrefsMerge.h').read_bytes()).hexdigest(),
     'archive_sha256': hashlib.sha256(archive.read_bytes()).hexdigest(),
     'undefined_symbols': undefined,

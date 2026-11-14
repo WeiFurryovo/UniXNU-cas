@@ -1158,6 +1158,30 @@ bp_banner_rtc(void)
 	    (long long) cas_rtc_offset, cas_rtc_apid, cas_rtc_saves, cas_rtc_save_error);
 }
 
+/* cas-wifi=1 (WifiProbe.c) reads the Wi-Fi's PCIe0 controller, pads and SMMU once and takes rows 8-10 (over FB8 and RTC). */
+extern char cas_wifi_short[3][48];
+extern void cas_wifi_probe(void);
+
+static void
+bp_banner_wifi(void)
+{
+	static int probed;
+	unsigned r, slot;
+
+	if (!probed) {
+		probed = 1;
+		cas_wifi_probe();
+	}
+	for (r = 0; r < 3; r++) {
+		if (!cas_wifi_short[r][0]) {
+			continue;
+		}
+		for (slot = 0; slot < 48; slot++) {
+			boot_progress_ext[8 + r][slot] = cas_wifi_short[r][slot];
+		}
+	}
+}
+
 /* sheng-staged-apps=1 copies the OS volume's deletable system apps into Data before launchd (zzy-staged-system-apps.patch):
  * stage (1 copying, 2 copied, 3 copied on an earlier boot, -1 no source, -2 no memory), files, MiB, failures, last error. */
 extern volatile int native_staged_apps_stage __attribute__((weak_import));
@@ -1310,6 +1334,7 @@ bp_banner_thread(void *argument, int result)
 		bp_banner_data();
 		bp_banner_fb8();
 		bp_banner_rtc();
+		bp_banner_wifi();
 		bp_banner_exits();
 		if (&native_gpu_short && native_gpu_short[0][0]) {
 			static const unsigned gpu_rows[6] = {0, 1, 2, 4, 5, 6};   /* all but the DATA and FREQ rows */
