@@ -6,6 +6,7 @@
 // reaches the DBI, ELBI, iATU or configuration windows. No PMIC write: the PHY's two supplies (pm8150_l5 0.88 V, pm8150_l9
 // 1.2 V, the live FDT's vreg-0p9/vreg-1p8 of qcom,pcie@1c00000) are the UFS PHY's (ufsphy_mem vdda-phy/vdda-pll), which runs.
 // cas-wifi=3: stage 2, then stage 3 (below): WLAN_EN, PERST#, link training and the endpoint's id.
+// cas-wifi=4: stages 2 and 3, then stage 4: BAR0 placed and the chip's MHI/BHI registers read.
 //
 // The addresses are UniXNU-alioth's (package/alioth_pcie.c, from gcc-kona.c and its own device tree); cas's live FDT has the
 // same qcom,pcie@1c00000 node, pads and SMMU. Only blocks that answer while the controller is collapsed are read: the clock
@@ -47,7 +48,7 @@ extern void IODelay(unsigned microseconds);
 char cas_wifi_short[3][48];
 volatile uint32_t cas_wifi_state[32];
 volatile int32_t cas_wifi_step;
-volatile uint32_t cas_wifi_s2[32];
+volatile uint32_t cas_wifi_s2[48];
 
 enum {
 	kGcc = 0x00100000, kTlmmNorth = 0x0f900000, kSmmu = 0x15000000, kParf = 0x01c00000, kPhy = 0x01c06000,
@@ -149,9 +150,11 @@ enum {
 };
 
 static void s3_rows(void);
+static void s4_rows(void);
 
 static void s2_rows(void) {
 	const int step = cas_wifi_step, n = step >= 100 ? step - 100 : step;
+	if (n >= 15 || n <= -15) {s4_rows(); return;}
 	if (n >= 9 || n <= -9) {s3_rows(); return;}
 	snprintf(cas_wifi_short[0], 48, "W2 s%s%d g%x o%x m%x k%x", step >= 100 ? ">" : "", step >= 100 ? step - 100 : step,
 	    cas_wifi_s2[0], cas_wifi_s2[1], cas_wifi_s2[2], cas_wifi_s2[3]);
@@ -226,7 +229,81 @@ static void s3_rows(void) {
 	snprintf(cas_wifi_short[2], 48, "EP i%x c%x b%x a%x", cas_wifi_s2[24], cas_wifi_s2[25], cas_wifi_s2[26], cas_wifi_s2[27]);
 }
 
-static void stage3(vm_offset_t parf) {
+// ---- stage 4 ----------------------------------------------------------------------------------------------------------
+// cas-wifi=4 runs stages 2 and 3 and then reads the QCA6390's own registers: BAR0 sized and placed at the start of the live
+// FDT's memory range (0x60300000), the root port's memory window opened over it, outbound iATU region 1 as memory TLPs,
+// and the endpoint's memory decoding on (its bus mastering stays off). A BAR read with no window behind it stops the CPU
+// (alioth's in24/in25), so the reads run only when every one of those reads back. Then MHI's registers at the start of
+// BAR0 and BHI's at the offset MHI reports, all below ath11k's window start (0x80000), so 0x310c (the window select) is
+// only read. alioth read the same block (BHI 0x100, BHIe 0x224): 0x224 is BHIe's MSMSOCID, which ath11k reads as
+// TCSR_SOC_HW_VERSION, major in bits 11:8 (2 for the hw2.0 parts ath11k drives).
+// Rows once the stage is under way:
+//   W4 s<step> z<BAR0 bytes> m<endpoint command/status> b<BAR0> a<iATU region 1 CTRL2>
+//   MHI l<MHIREGLEN> v<MHIVER> c<MHICFG> b<BHIOFF> e<BHIEOFF>
+//   SOC <0x224> x<BHI EXECENV> t<BHI STATUS> s<MHISTATUS> w<0x310c>    x: 0 PBL, 1 SBL, 2 AMSS; s: bits 15:8 MHI state
+// Steps: 15 BAR0 and the windows set, 16 registers read. -15 BAR0 is not a 64-bit memory BAR of 64 KiB..16 MiB, -16 a
+// window did not read back (no BAR read is made).
+enum {kMem = 0x60300000};
+
+static void s4_rows(void) {
+	const int step = cas_wifi_step;
+	snprintf(cas_wifi_short[0], 48, "W4 s%s%d z%x m%x b%x a%x", step >= 100 ? ">" : "", step >= 100 ? step - 100 : step,
+	    cas_wifi_s2[28], cas_wifi_s2[29], cas_wifi_s2[30], cas_wifi_s2[31]);
+	snprintf(cas_wifi_short[1], 48, "MHI l%x v%x c%x b%x e%x", cas_wifi_s2[32], cas_wifi_s2[33], cas_wifi_s2[34],
+	    cas_wifi_s2[35], cas_wifi_s2[36]);
+	snprintf(cas_wifi_short[2], 48, "SOC %x x%x t%x s%x w%x", cas_wifi_s2[37], cas_wifi_s2[38], cas_wifi_s2[39],
+	    cas_wifi_s2[40], cas_wifi_s2[41]);
+}
+
+static void stage4(vm_offset_t dbi, vm_offset_t atu, vm_offset_t conf) {
+	s2_enter(15);
+	wr(conf, 0x10, 0xffffffffu);
+	wr(conf, 0x14, 0xffffffffu);
+	const uint32_t mask = rd(conf, 0x10), maskHigh = rd(conf, 0x14), size = ~(mask & ~0xfu) + 1;
+	cas_wifi_s2[28] = size;
+	if ((mask & 0xf) != 0x4 || maskHigh != 0xffffffffu || size < 0x10000 || size > 0x1000000) {
+		cas_wifi_s2[30] = mask; cas_wifi_s2[29] = maskHigh;
+		s2_done(-15);
+		return;
+	}
+	wr(conf, 0x10, kMem);
+	wr(conf, 0x14, 0);
+	// Type 1 header memory base and limit: address bits 31:20 in bits 15:4 and 31:20.
+	wr(dbi, 0x20, ((kMem + size - 1) & 0xfff00000u) | (kMem >> 16));
+	wr(atu, 0x204, 0);
+	wr(atu, 0x200, 0);                                                           // MEM
+	wr(atu, 0x208, kMem);
+	wr(atu, 0x20c, 0);
+	wr(atu, 0x210, kMem + size - 1);
+	wr(atu, 0x214, kMem);
+	wr(atu, 0x218, 0);
+	wr(atu, 0x204, 1u << 31);
+	for (unsigned i = 0; i < 5 && !(rd(atu, 0x204) & (1u << 31)); ++i) IODelay(10);
+	// The status half is write-one-to-clear, so it is written as zeros.
+	wr(conf, 0x04, ((rd(conf, 0x04) & 0xffffu) & ~0x4u) | 0x2u);
+	cas_wifi_s2[29] = rd(conf, 0x04); cas_wifi_s2[30] = rd(conf, 0x10); cas_wifi_s2[31] = rd(atu, 0x204);
+	if (!(cas_wifi_s2[29] & 0x2u) || (cas_wifi_s2[29] & 0x4u) || (cas_wifi_s2[30] & ~0xfu) != kMem ||
+	    !(cas_wifi_s2[31] & (1u << 31)) || rd(conf, 0x14) != 0) {
+		s2_done(-16);
+		return;
+	}
+	s2_done(15);
+
+	s2_enter(16);
+	const vm_offset_t bar = ml_io_map(kMem, 0x4000);
+	if (!bar) {s2_done(-16); return;}
+	cas_wifi_s2[32] = rd(bar, 0x00); cas_wifi_s2[33] = rd(bar, 0x08); cas_wifi_s2[34] = rd(bar, 0x10);
+	const uint32_t bhi = rd(bar, 0x28), bhie = rd(bar, 0x2c);
+	cas_wifi_s2[35] = bhi; cas_wifi_s2[36] = bhie;
+	cas_wifi_s2[37] = rd(bar, 0x224);
+	if (bhi >= 0x40 && bhi <= 0x3000 && !(bhi & 3)) {cas_wifi_s2[38] = rd(bar, bhi + 0x28); cas_wifi_s2[39] = rd(bar, bhi + 0x2c);}
+	else {cas_wifi_s2[38] = 0xeeee; cas_wifi_s2[39] = 0xeeee;}
+	cas_wifi_s2[40] = rd(bar, 0x48);
+	cas_wifi_s2[41] = rd(bar, 0x310c);
+	s2_done(16);
+}
+
+static void stage3(vm_offset_t parf, unsigned mode) {
 	const vm_offset_t dbi = ml_io_map(kDbi, 0x1000), atu = ml_io_map(kAtu, 0x1000), conf = ml_io_map(kConf, 0x1000);
 	if (!dbi || !atu || !conf) {s2_done(-9); return;}
 
@@ -295,7 +372,9 @@ static void stage3(vm_offset_t parf) {
 	cas_wifi_s2[25] = rd(conf, 0x08);
 	cas_wifi_s2[26] = rd(conf, 0x10);
 	cas_wifi_s2[17] = ms; cas_wifi_s2[18] = rd(dbi, kElbiStatus); cas_wifi_s2[19] = rd(dbi, kLinkStatus);
-	s2_done((cas_wifi_s2[24] & 0xffff) == 0x17cb ? 14 : 13);
+	const bool qualcomm = (cas_wifi_s2[24] & 0xffff) == 0x17cb;
+	s2_done(qualcomm ? 14 : 13);
+	if (qualcomm && mode >= 4) stage4(dbi, atu, conf);
 }
 
 static void stage2(void *argument, int result) {
@@ -359,12 +438,12 @@ static void stage2(void *argument, int result) {
 	cas_wifi_s2[4] = status; cas_wifi_s2[5] = polls;
 	cas_wifi_s2[13] = rd(parf, 0x1b0);
 	s2_done(status & (1u << 6) ? 8 : 7);
-	if (!(status & (1u << 6)) && (uintptr_t)argument == 3) stage3(parf);
+	if (!(status & (1u << 6)) && (uintptr_t)argument >= 3) stage3(parf, (unsigned)(uintptr_t)argument);
 }
 
 void cas_wifi_probe(void) {
 	unsigned mode = 0;
-	if (!PE_parse_boot_argn("cas-wifi", &mode, sizeof(mode)) || mode < 1 || mode > 3) return;
+	if (!PE_parse_boot_argn("cas-wifi", &mode, sizeof(mode)) || mode < 1 || mode > 4) return;
 
 	gcc = ml_io_map(kGcc, 0x100000);
 	tlmm = ml_io_map(kTlmmNorth, 0x80000);
