@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
 // cas-wifi=1: stage 1 of the QCA6390 Wi-Fi path, reads only. What the boot loader left of the Wi-Fi's PCIe0 controller, its
 // pads and the application SMMU, so the later stages start from measured state instead of assumed state.
+// cas-wifi=2: stage 2, the controller's own power: the PCIe0 GDSC, its clocks, the core reset, the PARF setup and the PHY's
+// own sequence, then whether the PHY reports ready. The endpoint is not touched (WLAN_EN and PERST# stay low) and nothing
+// reaches the DBI, ELBI, iATU or configuration windows. No PMIC write: the PHY's two supplies (pm8150_l5 0.88 V, pm8150_l9
+// 1.2 V, the live FDT's vreg-0p9/vreg-1p8 of qcom,pcie@1c00000) are the UFS PHY's (ufsphy_mem vdda-phy/vdda-pll), which runs.
 //
 // The addresses are UniXNU-alioth's (package/alioth_pcie.c, from gcc-kona.c and its own device tree); cas's live FDT has the
 // same qcom,pcie@1c00000 node, pads and SMMU. Only blocks that answer while the controller is collapsed are read: the clock
@@ -16,6 +20,13 @@
 //   SM c<sCR0> n<SMRs> v<valid> f<free FAULT> b<free BYPASS> t<free TRANSLATE> m<slot of 0x1c00>/<slot of 0x1c01>
 //       a free slot is one no stream matches; its S2CR type is what the boot loader left (apps_smmu has qcom,skip-init).
 //       m: ff = no SMR matches that stream yet.
+// With cas-wifi=2 the rows become, once the stage starts (20 s after the banner, so the home screen is up first):
+//   W2 s<step> g<gdscr> o<CLK_OFF bits> m<votes> k<clkref>     s: the step reached, ">n" while step n is under way
+//   PHY p<PCS status> n<polls> R<refgen cmd>/<cfg> A<aux cmd>/<cfg> b<phy bcr>   p: bit 6 (PHYSTATUS) clear = ready
+//   PF t<device type> s<sys ctrl> l<ltssm> d<dbi base> z<slave size> i<int mask>
+// Steps: 1 snapshot, 2 GDSC on, 3 clock sources, 4 clock votes, 5 core reset and PARF, 6 PHY reset and sequence, 7 PHY ready,
+// 8 PHY not ready after 200 ms. Negative: -2 the GDSC did not come on, -4 a branch PARF or the PHY needs stayed off (the
+// block is then not accessed), -1 mapping failed.
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -27,35 +38,44 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern int PE_parse_boot_argn(const char *name, void *value, int size);
 extern int snprintf(char *buffer, unsigned long size, const char *format, ...);
 extern int printf(const char *format, ...);
+extern int kernel_thread_start(void (*entry)(void *, int), void *argument, void **thread);
+extern void thread_deallocate(void *thread);
+extern void IOSleep(unsigned milliseconds);
+extern void IODelay(unsigned microseconds);
 
 char cas_wifi_short[3][48];
 volatile uint32_t cas_wifi_state[32];
+volatile int32_t cas_wifi_step;
+volatile uint32_t cas_wifi_s2[24];
 
 enum {
-	kGcc = 0x00100000, kTlmmNorth = 0x0f900000, kSmmu = 0x15000000,
+	kGcc = 0x00100000, kTlmmNorth = 0x0f900000, kSmmu = 0x15000000, kParf = 0x01c00000, kPhy = 0x01c06000,
 	kGdscr = 0x6b004, kMisc = 0x52008, kCoreBcr = 0x6b000, kPhyBcr = 0x6c01c, kClkref = 0x8c004,
 	kStreamWlan0 = 0x1c00, kStreamWlan1 = 0x1c01,
 };
 static const uint32_t branches[9] = {0x6b010, 0x6b014, 0x6b01c, 0x6b024, 0x6b028, 0x6b02c, 0x6f004, 0x6f02c, 0x9000c};
 static const unsigned pads[5] = {20, 21, 79, 80, 81};
 
+static vm_offset_t gcc, tlmm, smmu;
+
 static uint32_t rd(vm_offset_t base, uint32_t offset) {return *(volatile uint32_t *)(base + offset);}
+static void wr(vm_offset_t base, uint32_t offset, uint32_t value) {
+	*(volatile uint32_t *)(base + offset) = value;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
 
-void cas_wifi_probe(void) {
-	unsigned mode = 0;
-	if (!PE_parse_boot_argn("cas-wifi", &mode, sizeof(mode)) || mode != 1) return;
-
-	const vm_offset_t gcc = ml_io_map(kGcc, 0x100000);
-	const vm_offset_t tlmm = ml_io_map(kTlmmNorth, 0x80000);
-	const vm_offset_t smmu = ml_io_map(kSmmu, 0x1000);
-	if (!gcc || !tlmm || !smmu) {snprintf(cas_wifi_short[0], 48, "WGC map failed %d%d%d", !gcc, !tlmm, !smmu); return;}
-
+static uint32_t clocks_off(void) {
 	uint32_t off = 0;
 	for (unsigned i = 0; i < 9; ++i) {
 		const uint32_t v = rd(gcc, branches[i]);
 		cas_wifi_state[8 + i] = v;
 		if (v & 0x80000000u) off |= 1u << i;           // CBCR CLK_OFF
 	}
+	return off;
+}
+
+static void snapshot(void) {
+	const uint32_t off = clocks_off();
 	const uint32_t gdscr = rd(gcc, kGdscr), misc = rd(gcc, kMisc), bcr = rd(gcc, kCoreBcr), pbcr = rd(gcc, kPhyBcr),
 	    clkref = rd(gcc, kClkref);
 	cas_wifi_state[0] = gdscr; cas_wifi_state[1] = misc; cas_wifi_state[2] = bcr; cas_wifi_state[3] = pbcr;
@@ -90,4 +110,160 @@ void cas_wifi_probe(void) {
 	snprintf(cas_wifi_short[2], 48, "SM c%x n%u v%u f%u b%u t%u m%x/%x", scr0, count, valid, freeType[2], freeType[1],
 	    freeType[0], match0, match1);
 	printf("cas-wifi: %s | %s | %s\n", cas_wifi_short[0], cas_wifi_short[1], cas_wifi_short[2]);
+}
+
+// ---- stage 2 ----------------------------------------------------------------------------------------------------------
+// The order is the vendor's and mainline's (pcie-qcom.c qcom_pcie_host_init with init_2_7_0, then phy-qcom-qmp-pcie power on):
+// clocks on, core reset pulsed, PARF set up, then the PHY reset pulsed and its table written, then PCS_STATUS polled until
+// PHYSTATUS (bit 6) clears. The PARF values are alioth's, the ones its link trained with (alioth_pcie.c step_parf_init,
+// evidence 2026-11-08-pc4-link-up.md); the PHY table is cas's own qcom,phy-sequence (identical to alioth's, 99 pairs, no
+// delays). gcc-sm8250.c gives every clock register: the six PCIe0 branch votes in 0x52008 (0 slv_axi, 1 mstr_axi, 2
+// cfg_ahb, 3 aux, 4 pipe, 5 slv_q2a), the PHY's aux 0x6f004, refgen 0x6f02c and clkref 0x8c004 branches, ddrss_pcie_sf_tbu
+// 0x8d058, and the two RCGs (CMD at +0: bit 0 UPDATE, bit 1 ROOT_EN; CFG at +4: source in 10:8, half-integer divider 2d-1
+// in 4:0): aux 0x6b038 from the 19.2 MHz crystal (qcom,use-19p2mhz-aux-clk), refgen 0x6f014 from GPLL0 600 MHz / 6 = 100 MHz
+// (ftbl_gcc_pcie_phy_refgen_clk_src, source 1; the live FDT's max-clock-frequency 100 MHz). alioth wrote 0x105 there, a
+// divider of 3, without the UPDATE bit, so its value never took; this writes the table's 0x10b and latches it.
+static const uint16_t phy_sequence[99][2] = {
+	{0x840, 0x03}, {0x094, 0x08}, {0x154, 0x34}, {0x16c, 0x08}, {0x058, 0x0f}, {0x0a4, 0x42}, {0x110, 0x24}, {0x11c, 0x03},
+	{0x118, 0xb4}, {0x10c, 0x02}, {0x1bc, 0x11}, {0x0bc, 0x82}, {0x0d4, 0x03}, {0x0d0, 0x55}, {0x0cc, 0x55}, {0x0b0, 0x1a},
+	{0x0ac, 0x0a}, {0x0c4, 0x68}, {0x0e0, 0x02}, {0x0dc, 0xaa}, {0x0d8, 0xab}, {0x0b8, 0x34}, {0x0b4, 0x14}, {0x158, 0x01},
+	{0x074, 0x06}, {0x07c, 0x16}, {0x084, 0x36}, {0x078, 0x06}, {0x080, 0x16}, {0x088, 0x36}, {0x1b0, 0x1e}, {0x1ac, 0xca},
+	{0x1b8, 0x18}, {0x1b4, 0xa2}, {0x050, 0x07}, {0x010, 0x01}, {0x01c, 0x31}, {0x020, 0x01}, {0x024, 0xde}, {0x028, 0x07},
+	{0x030, 0x4c}, {0x034, 0x06}, {0x29c, 0x12}, {0x284, 0x35}, {0x23c, 0x11}, {0x51c, 0x03}, {0x518, 0x1c}, {0x524, 0x1e},
+	{0x4e8, 0x00}, {0x4ec, 0x0e}, {0x4f0, 0x4a}, {0x4f4, 0x0f}, {0x5b4, 0x04}, {0x434, 0x7f}, {0x444, 0x70}, {0x510, 0x17},
+	{0x4d4, 0x04}, {0x4d8, 0x07}, {0x598, 0xd4}, {0x59c, 0x54}, {0x5a0, 0xdb}, {0x5a4, 0x3b}, {0x5a8, 0x31}, {0x584, 0x24},
+	{0x588, 0xe4}, {0x58c, 0xec}, {0x590, 0x3b}, {0x594, 0x36}, {0x570, 0x3f}, {0x574, 0x3f}, {0x578, 0xff}, {0x57c, 0x7f},
+	{0x580, 0x14}, {0x4fc, 0x00}, {0x4f8, 0xc0}, {0x460, 0x30}, {0x464, 0x00}, {0x5bc, 0x0c}, {0x4dc, 0x1b}, {0x408, 0x0c},
+	{0x414, 0x03}, {0x5b8, 0x30}, {0x9a4, 0x01}, {0xc90, 0x00}, {0xc40, 0x01}, {0xc48, 0x01}, {0xc50, 0x00}, {0xcb4, 0x33},
+	{0xcbc, 0x00}, {0xce0, 0x58}, {0xca4, 0x0f}, {0x048, 0x90}, {0xc1c, 0xc1}, {0x988, 0x77}, {0x998, 0x0b}, {0x8dc, 0x0d},
+	{0x9ec, 0x12}, {0x800, 0x00}, {0x844, 0x03},
+};
+
+enum {
+	kPhyStatus = 0x814, kPhyPowerDown = 0x840, kAuxRcg = 0x6b038, kRefgenRcg = 0x6f014, kPhyAux = 0x6f004, kRefgen = 0x6f02c,
+	kSfTbu = 0x8d058, kVotes = 0x3f,
+	// CLK_OFF bits of clocks_off() a block needs before it is accessed: PARF cfg_ahb, aux, mstr_axi, slv_axi; the PHY also
+	// its aux and refgen branches (the QMP PHY's "aux", "cfg_ahb", "refgen" clocks; clkref is checked on its own).
+	kParfClocks = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4), kPhyClocks = kParfClocks | (1u << 6) | (1u << 7),
+};
+
+static void s2_rows(void) {
+	const int step = cas_wifi_step;
+	snprintf(cas_wifi_short[0], 48, "W2 s%s%d g%x o%x m%x k%x", step >= 100 ? ">" : "", step >= 100 ? step - 100 : step,
+	    cas_wifi_s2[0], cas_wifi_s2[1], cas_wifi_s2[2], cas_wifi_s2[3]);
+	snprintf(cas_wifi_short[1], 48, "PHY p%x n%u R%x/%x A%x/%x b%x", cas_wifi_s2[4], cas_wifi_s2[5], cas_wifi_s2[6],
+	    cas_wifi_s2[7], cas_wifi_s2[8], cas_wifi_s2[9], cas_wifi_s2[10]);
+	snprintf(cas_wifi_short[2], 48, "PF t%x s%x l%x d%x z%x i%x", cas_wifi_s2[11], cas_wifi_s2[12], cas_wifi_s2[13],
+	    cas_wifi_s2[14], cas_wifi_s2[15], cas_wifi_s2[16]);
+}
+
+static void s2_gcc_read(void) {
+	cas_wifi_s2[0] = rd(gcc, kGdscr);
+	cas_wifi_s2[1] = clocks_off();
+	cas_wifi_s2[2] = rd(gcc, kMisc) & 0x3f;
+	cas_wifi_s2[3] = rd(gcc, kClkref);
+	cas_wifi_s2[6] = rd(gcc, kRefgenRcg); cas_wifi_s2[7] = rd(gcc, kRefgenRcg + 4);
+	cas_wifi_s2[8] = rd(gcc, kAuxRcg); cas_wifi_s2[9] = rd(gcc, kAuxRcg + 4);
+	cas_wifi_s2[10] = rd(gcc, kPhyBcr);
+}
+
+// Announce the step on the banner and give it a tick to draw before the step's first access: a write that stops this core
+// leaves ">n" on the screen.
+static void s2_enter(int step) {
+	cas_wifi_step = 100 + step;
+	s2_rows();
+	IOSleep(1200);
+}
+
+static void s2_done(int step) {
+	cas_wifi_step = step;
+	s2_gcc_read();
+	s2_rows();
+	printf("cas-wifi: s2 step %d: %s | %s | %s\n", step, cas_wifi_short[0], cas_wifi_short[1], cas_wifi_short[2]);
+}
+
+// clk-rcg2 update_config: the configuration only takes once UPDATE is set and the RCG clears it.
+static void rcg_set(uint32_t cmd, uint32_t cfg) {
+	wr(gcc, cmd + 4, cfg);
+	wr(gcc, cmd, rd(gcc, cmd) | 3u);                   // ROOT_EN | UPDATE
+	for (unsigned i = 0; i < 500 && (rd(gcc, cmd) & 1u); ++i) IODelay(1);
+}
+
+static void stage2(void *argument, int result) {
+	(void)argument; (void)result;
+	IOSleep(20000);
+	const vm_offset_t parf = ml_io_map(kParf, 0x2000), phy = ml_io_map(kPhy, 0x1000);
+	if (!parf || !phy) {cas_wifi_step = -1; s2_rows(); return;}
+
+	s2_enter(2);
+	wr(gcc, kGdscr, rd(gcc, kGdscr) & ~1u);           // SW_COLLAPSE out
+	for (unsigned i = 0; i < 100 && !(rd(gcc, kGdscr) & 0x80000000u); ++i) IOSleep(1);
+	if (!(rd(gcc, kGdscr) & 0x80000000u)) {s2_done(-2); return;}
+	s2_done(2);
+
+	s2_enter(3);
+	rcg_set(kAuxRcg, 0);                               // XO, divider bypassed: 19.2 MHz
+	rcg_set(kRefgenRcg, (1u << 8) | 11u);              // GPLL0 main / 6: 100 MHz
+	s2_done(3);
+
+	s2_enter(4);
+	wr(gcc, kMisc, rd(gcc, kMisc) | kVotes);
+	wr(gcc, kClkref, rd(gcc, kClkref) | 1u);
+	wr(gcc, kPhyAux, rd(gcc, kPhyAux) | 1u);
+	wr(gcc, kRefgen, rd(gcc, kRefgen) | 1u);
+	wr(gcc, kSfTbu, rd(gcc, kSfTbu) | 1u);
+	IOSleep(2);
+	s2_done(4);
+	if (cas_wifi_s2[1] & kParfClocks) {s2_done(-4); return;}
+
+	s2_enter(5);
+	wr(gcc, kCoreBcr, 1);                              // pcie_0_core_reset
+	IOSleep(2);
+	wr(gcc, kCoreBcr, 0);
+	IOSleep(2);
+	wr(parf, 0x1000, 4);                               // PARF_DEVICE_TYPE: root complex
+	wr(parf, 0x40, rd(parf, 0x40) & ~1u);             // PARF_PHY_CTRL: PHY_TEST_PWR_DOWN out
+	wr(parf, 0x4c, rd(parf, 0x4c) & ~(1u << 12));     // PARF_PHY_REFCLK: USE_PAD out
+	wr(parf, 0x20, rd(parf, 0x20) & ~(1u << 5));      // PARF_PM_CTRL: REQ_NOT_ENTR_L1 out
+	wr(parf, 0x350, 0);                                // PARF_DBI_BASE_ADDR_V2, as the vendor writes it
+	wr(parf, 0x00, (rd(parf, 0x00) & ~(1u << 29)) | (1u << 6) | (1u << 1)); // mux off; CORE_CLK_CGC_DIS, L1_CLK_RMV_DIS
+	wr(parf, 0x358, 0x4000000);                        // PARF_SLV_ADDR_SPACE_SIZE_V2: qcom,slv-addr-space-size
+	wr(parf, 0x174, rd(parf, 0x174) | (1u << 4));     // PARF_MHI_CLOCK_RESET_CTRL: BYPASS
+	wr(parf, 0x1a8, rd(parf, 0x1a8) | (1u << 31));    // PARF_AXI_MSTR_WR_ADDR_HALT_V2: EN
+	wr(parf, 0x22c, 0);                                // PARF_INT_ALL_MASK: no owner for these yet
+	wr(parf, 0x228, 0xffffffffu);                      // PARF_INT_ALL_CLEAR
+	cas_wifi_s2[11] = rd(parf, 0x1000); cas_wifi_s2[12] = rd(parf, 0x00); cas_wifi_s2[13] = rd(parf, 0x1b0);
+	cas_wifi_s2[14] = rd(parf, 0x350); cas_wifi_s2[15] = rd(parf, 0x358); cas_wifi_s2[16] = rd(parf, 0x22c);
+	s2_done(5);
+	if ((cas_wifi_s2[1] & kPhyClocks) || (cas_wifi_s2[3] & 0x80000000u)) {s2_done(-4); return;}
+
+	s2_enter(6);
+	wr(gcc, kPhyBcr, 1);                               // pcie_0_phy_reset
+	IOSleep(1);
+	wr(gcc, kPhyBcr, 0);
+	IOSleep(1);
+	for (unsigned i = 0; i < 99; ++i) wr(phy, phy_sequence[i][0], phy_sequence[i][1]);
+	s2_done(6);
+
+	uint32_t status = rd(phy, kPhyStatus), polls = 0;
+	for (; polls < 200 && (status & (1u << 6)); ++polls) {IOSleep(1); status = rd(phy, kPhyStatus);}
+	cas_wifi_s2[4] = status; cas_wifi_s2[5] = polls;
+	cas_wifi_s2[13] = rd(parf, 0x1b0);
+	s2_done(status & (1u << 6) ? 8 : 7);
+}
+
+void cas_wifi_probe(void) {
+	unsigned mode = 0;
+	if (!PE_parse_boot_argn("cas-wifi", &mode, sizeof(mode)) || (mode != 1 && mode != 2)) return;
+
+	gcc = ml_io_map(kGcc, 0x100000);
+	tlmm = ml_io_map(kTlmmNorth, 0x80000);
+	smmu = ml_io_map(kSmmu, 0x1000);
+	if (!gcc || !tlmm || !smmu) {snprintf(cas_wifi_short[0], 48, "WGC map failed %d%d%d", !gcc, !tlmm, !smmu); return;}
+	snapshot();
+	cas_wifi_step = 1;
+	if (mode == 2) {
+		void *thread = NULL;
+		if (kernel_thread_start(stage2, NULL, &thread) == 0) thread_deallocate(thread);
+	}
 }
