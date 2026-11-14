@@ -316,7 +316,7 @@ static void stage4(vm_offset_t parf, vm_offset_t dbi, vm_offset_t atu, vm_offset
 // reports SBL. Nothing is handed over past that: no BHIe vector table, no MHI rings, no MSI (its capability stays off, so the
 // endpoint raises no interrupt), and PBL only reads the buffer it is given.
 // The endpoint's DMA goes through apps_smmu, which faults a stream no SMR matches (sCR0.USFCFG, set on this board). PARF's
-// BDF-to-SID translation is left in its reset bypass, so the stream id the endpoint arrives with is not certain: one SMR
+// BDF-to-SID lookup gets the endpoint's entry (start of stage 5), the stream id is still not certain: one SMR
 // per PCIe0 id (0x1c00 the root port's, 0x1c01 the endpoint's in the iommu-map), each exact (mask 0, as Linux writes them: a
 // masked SMR 0x80011c00 read back 0 in wifi-005b while its S2CR took), in alioth's free slots (SMR invalid and S2CR not
 // TRANSLATE: this SMMU has qcom,skip-init, so idle slots are BYPASS or FAULT). A valid SMR already matching either id stops
@@ -399,9 +399,88 @@ static void s5_done(int step, vm_offset_t bar, uint32_t bhi) {
 	s2_done(step);
 }
 
+// ath11k_pci_power_up's ath11k_pci_sw_reset(power_on) before MHI starts: the chip's own LTSSM and hot-reset bits, its
+// interrupts left by the hot reset, the QFPROM blow supply off, the BHIe vectors cleared, the warm-boot marker cleared
+// (read-clear reset cause read), the SoC global reset, then MHICTRL reset for the SYSERR the global reset leaves. All of it
+// is the QCA6390's own registers through BAR0. fix_l1ss is left out (ASPM is off: link control 0x...08). Afterwards the
+// endpoint must still decode its BAR with its command bits and be in PBL (step 23; false: -23).
+static bool chip_sw_reset(vm_offset_t win, vm_offset_t bar, vm_offset_t conf, uint32_t bhi) {
+	chip_window = ~0u;
+	IOSleep(100);
+	uint32_t v = chip_rd(win, 0x1e081b0);
+	for (unsigned i = 0; v != 0x111 && i < 5; ++i) {
+		if (v == 0xffffffffu) IOSleep(5);
+		chip_wr(win, 0x1e081b0, 0x111);
+		v = chip_rd(win, 0x1e081b0);
+	}
+	chip_wr(win, 0x1e402bc, chip_rd(win, 0x1e402bc) | 0x10u);
+	IOSleep(5);
+	chip_wr(win, 0x1e08228, 0xffffffffu);
+	chip_wr(win, 0x1f8031c, chip_rd(win, 0x1f8031c) & ~0x4u);
+	chip_wr(win, 0x360, 0); chip_wr(win, 0x368, 0); chip_wr(win, 0x394, 0); chip_wr(win, 0x39c, 0);
+	cas_wifi_s2[79] = chip_rd(win, 0x1f80504);
+	IOSleep(10);
+	chip_wr(win, 0x1f80504, 0);
+	IOSleep(10);
+	cas_wifi_s2[76] = chip_rd(win, 0x1f8060c) & 0x0fffffffu;
+	v = chip_rd(win, 0x3008);
+	chip_wr(win, 0x3008, v | 1u);
+	IOSleep(10);
+	chip_wr(win, 0x3008, v & ~1u);
+	IOSleep(10);
+	chip_window = ~0u;                                                          // the reset clears the window register
+	cas_wifi_s2[77] = rd(bar, kMhiStatus);
+	wr(bar, 0x38, 0x2);                                                         // MHICTRL reset
+	unsigned settle = 0;
+	for (; settle < 1000 && ((rd(bar, 0x38) & 0x2u) || rd(bar, kMhiStatus) == 0xffffffffu); ++settle) IOSleep(1);
+	cas_wifi_s2[78] = (rd(bar, kMhiStatus) & 0xffffu) | settle << 16;
+	// The endpoint's command register and BAR0 survive a SoC reset in ath11k's view; if either did not, they go back and
+	// bit 28/29 of word 76 says so.
+	if ((rd(conf, 0x04) & 0x6u) != 0x6u) {wr(conf, 0x04, (rd(conf, 0x04) & 0xffffu) | 0x6u); cas_wifi_s2[76] |= 1u << 28;}
+	if ((rd(conf, 0x10) & ~0xfu) != kMem) {wr(conf, 0x10, kMem); wr(conf, 0x14, 0); cas_wifi_s2[76] |= 1u << 29;}
+	return settle < 1000 && rd(bar, bhi + kBhiExecEnv) == 0;
+}
+
+// mhi_fw_load_bhi: the image's address and size, then a nonzero session id in the doorbell; BHI_STATUS polled for 20 s.
+// All ones there was taken for a dead link once; wifi-005g showed the link up and the BAR decoding throughout, so all-ones
+// reads are counted (word 75) and the poll goes on. Words 68/69 the first nonzero status and its ms (ffff none), 53 the ms
+// the poll took (20000: no status). Returns the last status read.
+static uint32_t bhi_load(vm_offset_t bar, uint32_t bhi, uint64_t pa) {
+	wr(bar, bhi + kBhiIntVec, 0);
+	wr(bar, bhi + kBhiStatus, 0);
+	wr(bar, bhi + kBhiImgAddrHigh, (uint32_t)(pa >> 32));
+	wr(bar, bhi + kBhiImgAddrLow, (uint32_t)pa);
+	wr(bar, bhi + kBhiImgSize, kSblBytes);
+	wr(bar, bhi + kBhiImgTxDb, (rd(bar, bhi + kBhiImgTxDb) & ~0x3fffffffu) | 0x0ca5cafeu);   // a nonzero session id
+	unsigned ms = 0, dead = 0;
+	uint32_t raw = 0;
+	cas_wifi_s2[68] = 0; cas_wifi_s2[69] = 0xffff;
+	for (; ms < 20000; ++ms) {
+		raw = rd(bar, bhi + kBhiStatus);
+		if (raw && cas_wifi_s2[69] == 0xffff) {cas_wifi_s2[68] = raw; cas_wifi_s2[69] = ms;}
+		if (raw == 0xffffffffu) ++dead;
+		else if (raw >> 30 == 2 || raw >> 30 == 3) break;
+		IOSleep(1);
+	}
+	cas_wifi_s2[53] = ms; cas_wifi_s2[75] = dead;
+	return raw;
+}
+
 static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offset_t bar) {
 	const uint32_t bhi = cas_wifi_s2[35];
 	cas_wifi_s2[57] = rd(parf, kParfBdfToSidCfg);
+	// PARF's BDF-to-SID lookup is on (BDF_TO_SID_CFG bit 0 BYPASS reads 0) with an empty table, which Linux never leaves it
+	// in: qcom_pcie_config_sid_1_9_0 fills it from iommu-map, entry crc8(BDF big-endian, poly 7) = BDF << 16 | (SID - 0x1c00)
+	// << 8 | next. The root port's entry (BDF 0, offset 0, hash 0) is all zeros; the endpoint's (BDF 0x100, offset 1) goes
+	// at hash 0x15, written only into an empty table. wifi-005j's fault probe saw no endpoint access reach the bank at all.
+	// Word 57 bits 31:16 count the nonzero entries found before, word 60 is the endpoint's entry read back.
+	{
+		unsigned nonzero = 0;
+		for (unsigned i = 0; i < 256; ++i) nonzero += rd(parf, 0x2000 + 4 * i) != 0;
+		cas_wifi_s2[57] |= nonzero << 16;
+		if (!nonzero) wr(parf, 0x2000 + 4 * 0x15, 0x100u << 16 | 1u << 8);
+		cas_wifi_s2[60] = rd(parf, 0x2000 + 4 * 0x15);
+	}
 	cas_wifi_s2[45] = rd(smmu, 0x48);
 	cas_wifi_s2[42] = 0xff;
 
@@ -491,94 +570,48 @@ static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offse
 	// control 0x...08). After it the endpoint must still decode its BAR with its command bits and be in PBL; otherwise -23.
 	s2_enter(23);
 	const vm_offset_t win = ml_io_map(kMem, 0x100000);
-	if (!win) {s5_done(-23, bar, bhi); return;}
-	chip_window = ~0u;
-	IOSleep(100);
-	uint32_t v = chip_rd(win, 0x1e081b0);
-	for (unsigned i = 0; v != 0x111 && i < 5; ++i) {
-		if (v == 0xffffffffu) IOSleep(5);
-		chip_wr(win, 0x1e081b0, 0x111);
-		v = chip_rd(win, 0x1e081b0);
-	}
-	chip_wr(win, 0x1e402bc, chip_rd(win, 0x1e402bc) | 0x10u);
-	IOSleep(5);
-	chip_wr(win, 0x1e08228, 0xffffffffu);
-	chip_wr(win, 0x1f8031c, chip_rd(win, 0x1f8031c) & ~0x4u);
-	chip_wr(win, 0x360, 0); chip_wr(win, 0x368, 0); chip_wr(win, 0x394, 0); chip_wr(win, 0x39c, 0);
-	cas_wifi_s2[79] = chip_rd(win, 0x1f80504);
-	IOSleep(10);
-	chip_wr(win, 0x1f80504, 0);
-	IOSleep(10);
-	cas_wifi_s2[76] = chip_rd(win, 0x1f8060c) & 0x0fffffffu;
-	v = chip_rd(win, 0x3008);
-	chip_wr(win, 0x3008, v | 1u);
-	IOSleep(10);
-	chip_wr(win, 0x3008, v & ~1u);
-	IOSleep(10);
-	chip_window = ~0u;                                                          // the reset clears the window register
-	cas_wifi_s2[77] = rd(bar, kMhiStatus);
-	wr(bar, 0x38, 0x2);                                                         // MHICTRL reset
-	unsigned settle = 0;
-	for (; settle < 1000 && ((rd(bar, 0x38) & 0x2u) || rd(bar, kMhiStatus) == 0xffffffffu); ++settle) IOSleep(1);
-	cas_wifi_s2[78] = (rd(bar, kMhiStatus) & 0xffffu) | settle << 16;
-	// The endpoint's command register and BAR0 survive a SoC reset in ath11k's view; if either did not, they go back and
-	// bit 28/29 of word 76 says so.
-	if ((rd(conf, 0x04) & 0x6u) != 0x6u) {wr(conf, 0x04, (rd(conf, 0x04) & 0xffffu) | 0x6u); cas_wifi_s2[76] |= 1u << 28;}
-	if ((rd(conf, 0x10) & ~0xfu) != kMem) {wr(conf, 0x10, kMem); wr(conf, 0x14, 0); cas_wifi_s2[76] |= 1u << 29;}
-	if (settle == 1000 || rd(bar, bhi + kBhiExecEnv) != 0) {s5_done(-23, bar, bhi); return;}
+	if (!win || !chip_sw_reset(win, bar, conf, bhi)) {s5_done(-23, bar, bhi); return;}
 	s5_done(23, bar, bhi);
 
-	s2_enter(19);
-	const uint32_t ee = rd(bar, bhi + kBhiExecEnv), state = (rd(bar, kMhiStatus) >> 8) & 0xff;
-	if (ee != 0 || state == 0xff) {s5_done(-19, bar, bhi); return;}
-	// cas-wifi-fault=1: the bank translates instead of passing through, with both table walks disabled (TCR EPD0/EPD1), so every
-	// endpoint read terminates with a translation fault the bank records (SCTLR M | CFRE, no interrupt): whether PBL's DMA reaches
-	// apps_smmu at all, at which address and with which stream id. Words 104 SCTLR and 105 TCR read back; after the poll 106
-	// FSR, 107/108 FAR, 109 FSYNR0, 110 CBFRSYNRA (the stream id), 111 SCTLR again.
+	// cas-wifi-fault=1: a first load with the bank translating instead of passing through, both table walks disabled (TCR
+	// EPD0/EPD1), so every endpoint read terminates with a translation fault the bank records (SCTLR M | CFRE, no interrupt):
+	// whether PBL's DMA reaches apps_smmu, at which address, with which stream id. Then the chip is reset again, the bank goes
+	// back to pass-through and the real load follows. Words: 104 SCTLR read back | that load's first-status ms << 16, 105 its
+	// first nonzero BHI_STATUS, 106 FSR, 107/108 FAR, 109 FSYNR0, 110 CBFRSYNRA (the stream id), 111 TCR read back.
 	unsigned fault_probe = 0;
 	if (PE_parse_boot_argn("cas-wifi-fault", &fault_probe, sizeof(fault_probe)) && fault_probe == 1) {
+		s2_enter(19);
 		wr(cb, 0x30, 0x00a000a0u);                                            // T0SZ/T1SZ 32, EPD0, EPD1, 4 KiB granule
 		wr(cb, 0x58, rd(cb, 0x58));                                           // FSR, write-one-to-clear
 		wr(cb, 0, 0x21u);                                                     // M, CFRE
 		__asm__ volatile("dsb sy" ::: "memory");
-		cas_wifi_s2[104] = rd(cb, 0); cas_wifi_s2[105] = rd(cb, 0x30);
-	}
-	wr(bar, bhi + kBhiIntVec, 0);
-	wr(bar, bhi + kBhiStatus, 0);
-	wr(bar, bhi + kBhiImgAddrHigh, (uint32_t)(pa >> 32));
-	wr(bar, bhi + kBhiImgAddrLow, (uint32_t)pa);
-	wr(bar, bhi + kBhiImgSize, kSblBytes);
-	wr(bar, bhi + kBhiImgTxDb, (rd(bar, bhi + kBhiImgTxDb) & ~0x3fffffffu) | 0x0ca5cafeu);   // a nonzero session id
-	s5_done(19, bar, bhi);
-
-	// BHI_STATUS reading all ones is the endpoint not answering (UniXNU-sheng's MhiBoot: the link retrains while the boot loader
-	// starts), not an error: wifi-005d/f stopped on it after 316 ms. Those reads are counted and the poll goes on, 20 s at most.
-	unsigned ms = 0, dead = 0;
-	uint32_t raw = 0;
-	cas_wifi_s2[68] = 0; cas_wifi_s2[69] = 0xffff;
-	for (; ms < 20000; ++ms) {
-		raw = rd(bar, bhi + kBhiStatus);
-		if (raw && cas_wifi_s2[69] == 0xffff) {cas_wifi_s2[68] = raw; cas_wifi_s2[69] = ms;}
-		if (raw == 0xffffffffu) ++dead;
-		else if (raw >> 30 == 2 || raw >> 30 == 3) break;
-		IOSleep(1);
-	}
-	cas_wifi_s2[53] = ms; cas_wifi_s2[75] = dead;
-	if (fault_probe == 1) {
+		cas_wifi_s2[104] = rd(cb, 0); cas_wifi_s2[111] = rd(cb, 0x30);
+		if (rd(bar, bhi + kBhiExecEnv) != 0) {s5_done(-19, bar, bhi); return;}
+		bhi_load(bar, bhi, kImagePa);
+		cas_wifi_s2[104] |= cas_wifi_s2[69] << 16; cas_wifi_s2[105] = cas_wifi_s2[68];
 		cas_wifi_s2[106] = rd(cb, 0x58); cas_wifi_s2[107] = rd(cb, 0x60); cas_wifi_s2[108] = rd(cb, 0x64);
-		cas_wifi_s2[109] = rd(cb, 0x68); cas_wifi_s2[110] = rd(smmu_all, 4096 + 0x400 + 4 * bank); cas_wifi_s2[111] = rd(cb, 0);
+		cas_wifi_s2[109] = rd(cb, 0x68); cas_wifi_s2[110] = rd(smmu_all, 4096 + 0x400 + 4 * bank);
+		wr(cb, 0x58, rd(cb, 0x58));
+		wr(cb, 0, 0);
+		__asm__ volatile("dsb sy" ::: "memory");
+		if (rd(cb, 0) != 0 || !chip_sw_reset(win, bar, conf, bhi)) {s5_done(-23, bar, bhi); return;}
 	}
+
+	s2_enter(19);
+	const uint32_t ee = rd(bar, bhi + kBhiExecEnv), state = (rd(bar, kMhiStatus) >> 8) & 0xff;
+	if (ee != 0 || state == 0xff) {s5_done(-19, bar, bhi); return;}
+	s5_done(19, bar, bhi);
+	const uint32_t raw = bhi_load(bar, bhi, kImagePa);
 	// cnss2's cnss_pci_dump_qca6390_sram_mem, at once: TCSR_PBL_LOGGING (80), PBL_WLAN_BOOT_CFG (81), PBL_BOOTSTRAP_STATUS (82),
 	// BHI ERRDBG3 (83) and PBL's log, 80 bytes of SRAM at 0x1403d58 (84..103).
 	cas_wifi_s2[80] = chip_rd(win, 0x1b000f8); cas_wifi_s2[81] = chip_rd(win, 0x1e22b34);
 	cas_wifi_s2[82] = chip_rd(win, 0x1910008); cas_wifi_s2[83] = rd(bar, bhi + kBhiErrDbg1 + 8);
 	for (unsigned i = 0; i < 20; ++i) cas_wifi_s2[84 + i] = chip_rd(win, 0x1403d58 + 4 * i);
-	const int bhi_step = ms == 20000 ? -21 : raw >> 30 == 3 ? -20 : 20;
+	const int bhi_step = cas_wifi_s2[53] == 20000 ? -21 : raw >> 30 == 3 ? -20 : 20;
 	s5_done(bhi_step, bar, bhi);
 	if (bhi_step == 20) {
 		unsigned wait = 0;
 		for (; wait < 3000 && rd(bar, bhi + kBhiExecEnv) == 0; ++wait) IOSleep(1);
-		cas_wifi_s2[60] = wait;
 		s5_done(rd(bar, bhi + kBhiExecEnv) == 1 ? 21 : -22, bar, bhi);
 	}
 	// Whatever the outcome, 10 s later: the BHI and MHI state, and whether the endpoint still decodes its BAR (its command
@@ -666,7 +699,7 @@ static void stage3(vm_offset_t parf, unsigned mode) {
 static void stage2(void *argument, int result) {
 	(void)result;
 	IOSleep(20000);
-	const vm_offset_t parf = ml_io_map(kParf, 0x2000), phy = ml_io_map(kPhy, 0x1000);
+	const vm_offset_t parf = ml_io_map(kParf, 0x3000), phy = ml_io_map(kPhy, 0x1000);
 	if (!parf || !phy) {cas_wifi_step = -1; s2_rows(); return;}
 
 	s2_enter(2);
