@@ -332,8 +332,11 @@ static void stage4(vm_offset_t parf, vm_offset_t dbi, vm_offset_t atu, vm_offset
 //       bank info: bits 7:0 the bank (ff none), 15:8 CBA2R, 23:16 SCTLR before, 31:24 SCTLR after
 //   BHI a<image PA> t<BHI_STATUS> e<BHI_ERRCODE> x<EE> m<ms to status>     t: bits 31:30 2 = success, 3 = error
 //   MH s<MHISTATUS> c<endpoint command> o<root port command> d<PARF BDF_TO_SID_CFG> q<ERRDBG1>
-// The image buffer (raw words 66, 67): 66 bit 0 IOMallocContiguous (below 4 GiB) gave memory, bit 1 a physical address, bit 4
-// the fallback anywhere was tried, bit 5 it gave memory, bits 15:8 the narrowest SMMU address width; 67 vm_page_free_count.
+// The image buffer is physically contiguous below 4 GiB: the QCA6390 addresses 32 bits (ath11k's DMA mask). wifi-005d's buffer
+// at 0x10e86b000 got BHI status 0xffffffff, error 0xef128100, ERRDBG1 its low word; wifi-005c found nothing below 4 GiB six
+// minutes into the boot. So it is taken at "bsd_init enter" (BootProgressMin.c's boot_progress_stage calls cas_wifi_reserve),
+// and only retried at stage 5 when that failed. Raw words 66, 67: 66 bits 1:0 3 the early allocation gave a buffer below 4 GiB,
+// bit 4 retried at stage 5, bit 5 the retry gave one; 67 vm_page_free_count at the early one (16 KiB pages).
 // Steps: 17 stream matched, 18 image placed and bus mastering on, 19 doorbell rung, 20 BHI success, 21 PBL reports SBL.
 // -17 no free slot or bank, a conflicting SMR, extended stream ids, an unexpected geometry or a write that did not read back, -18 no image or no contiguous buffer the path can address, -19 the endpoint is
 // not in PBL, -20 BHI reported an error, -21 no BHI status in 5 s, -22 success but no SBL in 3 s.
@@ -350,6 +353,25 @@ extern char KHEAP_DEFAULT[];                                                  //
 extern uint64_t IOKernelAllocateWithPhysicalRestrict(void *kheap, uint64_t size, uint64_t maxPhys, uint64_t alignment, bool contiguous);
 extern uint64_t kvtophys(vm_offset_t va);
 extern unsigned int vm_page_free_count;
+extern void IOKernelFreePhysical(void *kheap, uint64_t address, uint64_t size);
+
+static uint8_t *cas_wifi_image;
+static uint64_t cas_wifi_image_pa;
+
+static uint8_t *low_contiguous(uint64_t *pa) {
+	const uint64_t va = IOKernelAllocateWithPhysicalRestrict(KHEAP_DEFAULT, kSblBytes, 0xffffffffull, 0x1000, true);
+	*pa = va ? kvtophys((vm_offset_t)va) : 0;
+	if (va && (!*pa || *pa + kSblBytes > 0x100000000ull)) {IOKernelFreePhysical(KHEAP_DEFAULT, va, kSblBytes); *pa = 0; return NULL;}
+	return (uint8_t *)va;
+}
+
+void cas_wifi_reserve(void) {
+	unsigned mode = 0;
+	if (cas_wifi_image || cas_qca6390_sbl_size != kSblBytes || !PE_parse_boot_argn("cas-wifi", &mode, sizeof(mode)) || mode < 5) return;
+	cas_wifi_s2[67] = vm_page_free_count;
+	cas_wifi_image = low_contiguous(&cas_wifi_image_pa);
+	cas_wifi_s2[66] = cas_wifi_image ? 3u : 0u;
+}
 extern void *memcpy(void *, const void *, size_t);
 
 static void s5_rows(void) {
@@ -438,29 +460,12 @@ static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offse
 
 	// Cacheable memory, cleaned to the point of coherency, so the endpoint reads the image whether or not the bus snoops.
 	s2_enter(18);
-	uint64_t pa = 0;
-	uint8_t *image = NULL;
-	cas_wifi_s2[48] = cas_qca6390_sbl_size; cas_wifi_s2[67] = vm_page_free_count;
-	if (cas_qca6390_sbl_size == kSblBytes) {
-		image = IOMallocContiguous(kSblBytes, 0x1000, &pa);
-		cas_wifi_s2[66] = (image ? 1u : 0u) | (pa ? 2u : 0u);
-		if (!image || !pa || pa + kSblBytes > 0x100000000ull) {
-			// wifi-005c: none below 4 GiB about six minutes into the boot. Anywhere instead: IMGADDR_HIGH carries the upper word, the
-			// stream's context is VA64 and the address must fit the SMMU's input, output and upstream bus widths (ID2). PBL only
-			// reads the buffer, so an address the path cannot carry costs a BHI error, not a stray write.
-			const uint32_t id2 = rd(smmu, 0x28);
-			static const uint8_t bits[6] = {32, 36, 40, 42, 44, 48};
-			unsigned width = 48;
-			for (unsigned shift = 0; shift <= 8; shift += 4) {
-				const unsigned code = (id2 >> shift) & 15;
-				if (code > 5) width = 0; else if (bits[code] < width) width = bits[code];
-			}
-			cas_wifi_s2[66] |= 0x10u | width << 8;
-			image = (uint8_t *)IOKernelAllocateWithPhysicalRestrict(KHEAP_DEFAULT, kSblBytes, 0, 0x1000, true);
-			pa = image ? kvtophys((vm_offset_t)image) : 0;
-			if (image) cas_wifi_s2[66] |= 0x20u;
-			if (pa && width < 64 && pa + kSblBytes > (1ull << width)) pa = 0;
-		}
+	uint64_t pa = cas_wifi_image_pa;
+	uint8_t *image = cas_wifi_image;
+	cas_wifi_s2[48] = cas_qca6390_sbl_size;
+	if (!image && cas_qca6390_sbl_size == kSblBytes) {
+		image = low_contiguous(&pa);
+		cas_wifi_s2[66] |= 0x10u | (image ? 0x20u : 0u);
 	}
 	cas_wifi_s2[47] = (uint32_t)pa; cas_wifi_s2[59] = (uint32_t)(pa >> 32);
 	if (!image || !pa) {s5_done(-18, bar, 0); return;}
