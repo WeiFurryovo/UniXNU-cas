@@ -332,13 +332,14 @@ static void stage4(vm_offset_t parf, vm_offset_t dbi, vm_offset_t atu, vm_offset
 //       bank info: bits 7:0 the bank (ff none), 15:8 CBA2R, 23:16 SCTLR before, 31:24 SCTLR after
 //   BHI a<image PA> t<BHI_STATUS> e<BHI_ERRCODE> x<EE> m<ms to status>     t: bits 31:30 2 = success, 3 = error
 //   MH s<MHISTATUS> c<endpoint command> o<root port command> d<PARF BDF_TO_SID_CFG> q<ERRDBG1>
-// The image buffer is physically contiguous below 4 GiB: the QCA6390 addresses 32 bits (ath11k's DMA mask). wifi-005d's buffer
-// at 0x10e86b000 got BHI status 0xffffffff, error 0xef128100, ERRDBG1 its low word; wifi-005c found nothing below 4 GiB six
-// minutes into the boot. So it is taken at "bsd_init enter" (BootProgressMin.c's boot_progress_stage calls cas_wifi_reserve),
-// and only retried at stage 5 when that failed. Raw words 66, 67: 66 bits 1:0 3 the early allocation gave a buffer below 4 GiB,
-// bit 4 retried at stage 5, bit 5 the retry gave one; 67 vm_page_free_count at the early one (16 KiB pages).
+// The image buffer must be below 4 GiB: the QCA6390 addresses 32 bits (ath11k's DMA mask; wifi-005d's buffer at 0x10e86b000 got
+// BHI status 0xffffffff, error 0xef128100, ERRDBG1 its low word). XNU owns no memory there: UEFI hands it only 0x100000000 +
+// 5 GiB (uefi-cas MemoryMapXnuLib), so wifi-005c/e found nothing below 4 GiB even at bsd_init. The buffer is therefore the
+// first 512 KiB of 0xc0000000..0xffffffff, DDR in the live FDT's memory node that no reserved-memory node, UEFI map entry or
+// XNU range covers, mapped as device memory (so no cache maintenance) and written a word at a time, then read back whole.
+// Raw word 66: 1 mapped, 3 the read-back matched; 67 the first mismatching word index when it did not.
 // Steps: 17 stream matched, 18 image placed and bus mastering on, 19 doorbell rung, 20 BHI success, 21 PBL reports SBL.
-// -17 no free slot or bank, a conflicting SMR, extended stream ids, an unexpected geometry or a write that did not read back, -18 no image or no contiguous buffer the path can address, -19 the endpoint is
+// -17 no free slot or bank, a conflicting SMR, extended stream ids, an unexpected geometry or a write that did not read back, -18 no image, the buffer could not be mapped or did not read back, -19 the endpoint is
 // not in PBL, -20 BHI reported an error, -21 no BHI status in 5 s, -22 success but no SBL in 3 s.
 enum {
 	kSblBytes = 512 * 1024, kSmrValid = 1u << 31, kS2crTypeMask = 3u << 16, kCbarS1TransS2Bypass = 1u << 16,
@@ -346,33 +347,9 @@ enum {
 	kBhiExecEnv = 0x28, kBhiStatus = 0x2c, kBhiErrCode = 0x30, kBhiErrDbg1 = 0x34, kMhiStatus = 0x48,
 	kParfBdfToSidCfg = 0x2c00,
 };
+static const uint64_t kImagePa = 0xc0000000ull;
 extern const uint32_t cas_qca6390_sbl_size;
 extern const uint8_t cas_qca6390_sbl[];
-extern void *IOMallocContiguous(vm_size_t size, vm_size_t alignment, uint64_t *physicalAddress);
-extern char KHEAP_DEFAULT[];                                                  // struct kalloc_heap, only passed through
-extern uint64_t IOKernelAllocateWithPhysicalRestrict(void *kheap, uint64_t size, uint64_t maxPhys, uint64_t alignment, bool contiguous);
-extern uint64_t kvtophys(vm_offset_t va);
-extern unsigned int vm_page_free_count;
-extern void IOKernelFreePhysical(void *kheap, uint64_t address, uint64_t size);
-
-static uint8_t *cas_wifi_image;
-static uint64_t cas_wifi_image_pa;
-
-static uint8_t *low_contiguous(uint64_t *pa) {
-	const uint64_t va = IOKernelAllocateWithPhysicalRestrict(KHEAP_DEFAULT, kSblBytes, 0xffffffffull, 0x1000, true);
-	*pa = va ? kvtophys((vm_offset_t)va) : 0;
-	if (va && (!*pa || *pa + kSblBytes > 0x100000000ull)) {IOKernelFreePhysical(KHEAP_DEFAULT, va, kSblBytes); *pa = 0; return NULL;}
-	return (uint8_t *)va;
-}
-
-void cas_wifi_reserve(void) {
-	unsigned mode = 0;
-	if (cas_wifi_image || cas_qca6390_sbl_size != kSblBytes || !PE_parse_boot_argn("cas-wifi", &mode, sizeof(mode)) || mode < 5) return;
-	cas_wifi_s2[67] = vm_page_free_count;
-	cas_wifi_image = low_contiguous(&cas_wifi_image_pa);
-	cas_wifi_s2[66] = cas_wifi_image ? 3u : 0u;
-}
-extern void *memcpy(void *, const void *, size_t);
 
 static void s5_rows(void) {
 	const int step = cas_wifi_step;
@@ -458,21 +435,19 @@ static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offse
 	if (!matched) {s5_done(-17, bar, 0); return;}
 	s5_done(17, bar, 0);
 
-	// Cacheable memory, cleaned to the point of coherency, so the endpoint reads the image whether or not the bus snoops.
 	s2_enter(18);
-	uint64_t pa = cas_wifi_image_pa;
-	uint8_t *image = cas_wifi_image;
-	cas_wifi_s2[48] = cas_qca6390_sbl_size;
-	if (!image && cas_qca6390_sbl_size == kSblBytes) {
-		image = low_contiguous(&pa);
-		cas_wifi_s2[66] |= 0x10u | (image ? 0x20u : 0u);
-	}
-	cas_wifi_s2[47] = (uint32_t)pa; cas_wifi_s2[59] = (uint32_t)(pa >> 32);
-	if (!image || !pa) {s5_done(-18, bar, 0); return;}
-	memcpy(image, cas_qca6390_sbl, kSblBytes);
-	for (uintptr_t line = (uintptr_t)image; line < (uintptr_t)image + kSblBytes; line += 64)
-		__asm__ volatile("dc cvac, %0" :: "r"(line) : "memory");
+	const uint64_t pa = kImagePa;
+	const vm_offset_t image = cas_qca6390_sbl_size == kSblBytes ? ml_io_map(kImagePa, kSblBytes) : 0;
+	cas_wifi_s2[47] = (uint32_t)pa; cas_wifi_s2[59] = (uint32_t)(pa >> 32); cas_wifi_s2[48] = cas_qca6390_sbl_size;
+	if (!image) {s5_done(-18, bar, 0); return;}
+	cas_wifi_s2[66] = 1;
+	const uint32_t *words = (const uint32_t *)cas_qca6390_sbl;
+	for (unsigned i = 0; i < kSblBytes / 4; ++i) *(volatile uint32_t *)(image + 4 * i) = words[i];
 	__asm__ volatile("dsb sy" ::: "memory");
+	unsigned bad = 0;
+	while (bad < kSblBytes / 4 && rd(image, 4 * bad) == words[bad]) ++bad;
+	if (bad < kSblBytes / 4) {cas_wifi_s2[67] = bad; s5_done(-18, bar, 0); return;}
+	cas_wifi_s2[66] = 3;
 	wr(dbi, 0x8bc, rd(dbi, 0x8bc) | 1u);
 	wr(dbi, 0x04, (rd(dbi, 0x04) & 0xffffu) | 0x6u);                             // root port: memory, bus master
 	wr(dbi, 0x8bc, rd(dbi, 0x8bc) & ~1u);

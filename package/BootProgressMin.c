@@ -520,30 +520,15 @@ boot_progress_start(void)
 	bp_refresh();
 }
 
-extern void cas_wifi_reserve(void);
-
 void
 boot_progress_stage(const char *text)
 {
 	char line[BP_MAX_COLS + 1];
 	struct bp_out out;
-	static const char wifi_reserve_at[] = "bsd_init enter";
 
 	g_state.stages++;
 	if (text == NULL) {
 		return;
-	}
-	/* cas-wifi=5 (WifiProbe.c) takes the QCA6390's image buffer here, while memory below 4 GiB is still unfragmented: IOKit
-	 * and the VM are up, and this is the bootstrap thread. */
-	{
-		unsigned index = 0;
-
-		while (wifi_reserve_at[index] && text[index] == wifi_reserve_at[index]) {
-			index++;
-		}
-		if (!wifi_reserve_at[index] && !text[index]) {
-			cas_wifi_reserve();
-		}
 	}
 	/* Every stage lands in the panel and in the log, so the screen shows the last milestone
 	 * reached even when the log has wrapped past it. */
