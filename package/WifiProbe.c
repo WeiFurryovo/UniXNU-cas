@@ -39,6 +39,7 @@
 typedef uintptr_t vm_offset_t;
 typedef uintptr_t vm_size_t;
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 extern int PE_parse_boot_argn(const char *name, void *value, int size);
 extern int snprintf(char *buffer, unsigned long size, const char *format, ...);
 extern int printf(const char *format, ...);
@@ -476,8 +477,8 @@ static uint32_t bhi_load(vm_offset_t bar, uint32_t bhi, uint64_t pa) {
 //    {address, size} entry per 512 KiB), the 128 channel contexts (0xc0510000; channels 0/1 LOOPBACK on event ring 0, 20/21
 //    IPCR on ring 1, all disabled, burst mode off), the two event ring contexts (0xc0512000; ring 0 32 elements, MSI 1, ring 1
 //    256 elements, 1 ms moderation, MSI 2), the command context (0xc0513000) and the rings (0xc0520000 command, 128 elements;
-//    0xc0521000 and 0xc0522000 the event rings). All of it is zeroed first, mapped device memory like stage 5's image,
-//    at most 512 KiB per mapping (step 18).
+//    0xc0521000 and 0xc0522000 the event rings). All of it is zeroed first, mapped device memory like stage 5's image
+//    (ml_io_map_unmappable, see step 18).
 //  - Step 24 (after the reset, before the doorbell) turns the bank from pass-through into stage 1 translation with one table
 //    of its own: level 1 at 0xc0600000, level 2 at 0xc0601000, three 2 MiB blocks mapping 0xc0000000..0xc05fffff to themselves
 //    (read/write, AF, MAIR attribute 0 = normal non-cacheable, the walks non-cacheable too), so the endpoint reaches those
@@ -815,49 +816,34 @@ static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offse
 	s2_enter(18);
 	const uint64_t pa = kImagePa;
 	// Stage 5 places the first 512 KiB, stage 6 the whole file and behind it what MHI reads from the host (s6_place).
-	// One ml_io_map of the whole 6 MiB window never returned (wifi-006b: the rest of the system ran on for hours), where
-	// stage 5's 512 KiB at the same address and stage 4's 1 MiB BAR always do; so every mapping here is at most 512 KiB: one
-	// per image piece, one for 0xc0500000..0xc057ffff (the table, contexts and rings), 8 KiB for the page tables. Each one,
-	// and each piece copied and read back, leaves word 142 (0x10 reading the embedded image, 0x11 read, 0x12 mapping the piece
-	// at word 143's offset, 2 placed up to it, 0x13/0x14 mapping the contexts / tables, 3 zeroed, 4 contexts placed) followed
-	// by 2.1 s, the log's period, in stage 6. Word 143 is the offset (at 0x11 the image's word sum).
+	// Not through ml_io_map: that takes kernel VA from io_submap, 8 MiB for the whole system (osfmk/arm/io_map.c
+	// IO_MAP_SIZE), permanently and KMA_NOFAIL, so a request that does not fit waits forever: wifi-006/006b's 6 MiB window
+	// left this thread waiting while the system ran on, wifi-006c's 512 KiB pieces filled it and the next ml_io_map anywhere
+	// (step 23's BAR, the log's) waited too. ml_io_map_unmappable(VM_WIMG_IO) maps the same device memory from kernel_map.
+	// Word 142: 0x10 reading the embedded image, 0x11 read (143 its word sum), 0x12 mapped, 2 placed and read back, 3 zeroed
+	// behind it, 4 contexts placed.
 	const uint32_t size = cas_qca6390_fw_size, bytes_placed = mode >= 6 ? size : kSblBytes;
 	const uint32_t *words = (const uint32_t *)cas_qca6390_fw;
-	const unsigned pace = mode >= 6 ? 2100 : 0;
 	cas_wifi_s2[47] = (uint32_t)pa; cas_wifi_s2[59] = (uint32_t)(pa >> 32); cas_wifi_s2[48] = size;
 	if (size < kSblBytes || size > kVecAt || (size & 3)) {s5_done(-18, bar, 0); return;}
-	if (pace) {
-		cas_wifi_s2[142] = 0x10; IOSleep(pace);
-		uint32_t sum = 0;
-		for (unsigned i = 0; i < size / 4; ++i) sum += words[i];
-		cas_wifi_s2[143] = sum; cas_wifi_s2[142] = 0x11; IOSleep(pace);
-	}
-	for (uint32_t at = 0; at < bytes_placed; at += kSblBytes) {
-		const uint32_t end = bytes_placed - at < kSblBytes ? bytes_placed : at + kSblBytes;
-		if (pace) {cas_wifi_s2[143] = at; cas_wifi_s2[142] = 0x12; IOSleep(pace);}
-		const vm_offset_t piece = ml_io_map(kImagePa + at, kSblBytes);
-		if (!piece) {s5_done(-18, bar, 0); return;}
-		cas_wifi_s2[66] = 1;
-		for (uint32_t i = 0; i < (end - at) / 4; ++i) *(volatile uint32_t *)(piece + 4 * i) = words[at / 4 + i];
-		__asm__ volatile("dsb sy" ::: "memory");
-		unsigned bad = 0;
-		while (bad < (end - at) / 4 && rd(piece, 4 * bad) == words[at / 4 + bad]) ++bad;
-		if (bad < (end - at) / 4) {cas_wifi_s2[67] = at / 4 + bad; s5_done(-18, bar, 0); return;}
-		if (pace) {cas_wifi_s2[143] = end; cas_wifi_s2[142] = 2; IOSleep(pace);}
-	}
-	vm_offset_t tables = 0;
+	cas_wifi_s2[142] = 0x10;
+	uint32_t sum = 0;
+	for (unsigned i = 0; i < size / 4; ++i) sum += words[i];
+	cas_wifi_s2[143] = sum; cas_wifi_s2[142] = 0x11;
+	const vm_offset_t image = ml_io_map_unmappable(kImagePa, mode >= 6 ? kWindowBytes : kSblBytes, 0x7 /* VM_WIMG_IO */);
+	if (!image) {s5_done(-18, bar, 0); return;}
+	cas_wifi_s2[66] = 1; cas_wifi_s2[142] = 0x12;
+	for (unsigned i = 0; i < bytes_placed / 4; ++i) *(volatile uint32_t *)(image + 4 * i) = words[i];
+	__asm__ volatile("dsb sy" ::: "memory");
+	unsigned bad = 0;
+	while (bad < bytes_placed / 4 && rd(image, 4 * bad) == words[bad]) ++bad;
+	if (bad < bytes_placed / 4) {cas_wifi_s2[67] = bad; s5_done(-18, bar, 0); return;}
+	cas_wifi_s2[142] = 2;
 	if (mode >= 6) {
-		cas_wifi_s2[143] = kVecAt; cas_wifi_s2[142] = 0x13; IOSleep(pace);
-		const vm_offset_t ctx = ml_io_map(kImagePa + kVecAt, kSblBytes);
-		cas_wifi_s2[143] = kL1At; cas_wifi_s2[142] = 0x14; IOSleep(pace);
-		tables = ml_io_map(kImagePa + kL1At, kWindowBytes - kL1At);
-		if (!ctx || !tables) {s5_done(-18, bar, 0); return;}
-		for (uint32_t i = 0; i < kSblBytes; i += 4) *(volatile uint32_t *)(ctx + i) = 0;
-		for (uint32_t i = 0; i < kWindowBytes - kL1At; i += 4) *(volatile uint32_t *)(tables + i) = 0;
+		for (uint32_t i = kVecAt; i < kWindowBytes; i += 4) *(volatile uint32_t *)(image + i) = 0;
 		__asm__ volatile("dsb sy" ::: "memory");
-		cas_wifi_s2[143] = kWindowBytes; cas_wifi_s2[142] = 3; IOSleep(pace);
-		// s6_place and s6_tables address the window by offset from 0xc0000000; each reaches only its own mapping.
-		if (!s6_place(ctx - kVecAt)) {cas_wifi_s2[67] = 0xffffffffu; s5_done(-18, bar, 0); return;}
+		cas_wifi_s2[142] = 3;
+		if (!s6_place(image)) {cas_wifi_s2[67] = 0xffffffffu; s5_done(-18, bar, 0); return;}
 		cas_wifi_s2[142] = 4;
 	}
 	cas_wifi_s2[66] = 3;
@@ -876,7 +862,7 @@ static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offse
 	// PERST#, without this, and got BHI error 0xef128100 at 316 ms each time. fix_l1ss is left out (ASPM is off: link
 	// control 0x...08). After it the endpoint must still decode its BAR with its command bits and be in PBL; otherwise -23.
 	s2_enter(23);
-	const vm_offset_t win = ml_io_map(kMem, 0x100000);
+	const vm_offset_t win = ml_io_map_unmappable(kMem, 0x100000, 0x7 /* VM_WIMG_IO; see step 18 */);
 	if (!win || !chip_sw_reset(win, bar, conf, bhi)) {s5_done(-23, bar, bhi); return;}
 	s5_done(23, bar, bhi);
 
@@ -904,7 +890,7 @@ static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offse
 		if (rd(cb, 0) != 0 || !chip_sw_reset(win, bar, conf, bhi)) {s5_done(-23, bar, bhi); return;}
 	}
 
-	if (mode >= 6 && !s6_tables(tables - kL1At, cb, smmu_all, bank)) return;
+	if (mode >= 6 && !s6_tables(image, cb, smmu_all, bank)) return;
 
 	s2_enter(19);
 	const uint32_t ee = rd(bar, bhi + kBhiExecEnv), state = (rd(bar, kMhiStatus) >> 8) & 0xff;
