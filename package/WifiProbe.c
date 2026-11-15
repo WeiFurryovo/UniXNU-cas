@@ -505,7 +505,7 @@ static uint32_t bhi_load(vm_offset_t bar, uint32_t bhi, uint64_t pa) {
 // stage goes on); 27 the execution environment SBL (20 s); 28 BHIe: the table's address and size and a sequence number in the
 // doorbell, TXVECSTATUS polled 20 s for transfer complete; 29 the environment AMSS (20 s). The event rings are recycled as
 // mhi_process_ctrl_ev_ring does while waiting: the write pointer to just behind the context's read pointer, then its doorbell.
-// No MSI (the capability stays off), no channel is started, no command is sent.
+// MSI is on but aimed at the window's last page (s6_msi_enable), no channel is started, no command is sent.
 // Raw words: 112 MHISTATUS at READY | ms << 16, 113 CHDBOFF, 114 ERDBOFF, 115 MHICFG written back, 116 MHISTATUS after M0 |
 // ms << 16, 117 EE seen | ms << 16, 118 TXVECSTATUS, 119 its ms, 120 EE after BHIe | ms << 16, 121 MHISTATUS at the last
 // record, 122/123 the event ring contexts' read pointers, 124..131 ring 0's first 16 events, two a word, each event type << 8 |
@@ -530,6 +530,34 @@ enum {
 };
 static vm_offset_t s6_img, s6_win, s6_cb, s6_smmu_all;
 static uint32_t s6_erdb, s6_frsyn, s6_entries, s6_acked[2];
+enum {kMsiAt = 0x5ff000, kMsiData = 0x100};
+
+// The endpoint's MSI writes land in the window's last page, not at an interrupt controller: 170 counts the nonzero words
+// taken from there (each is then zeroed), 171 the last one (kMsiData + vector).
+static void s6_msi(void) {
+	if (!s6_img) return;
+	const uint32_t v = rd(s6_img, kMsiAt);
+	if (v) {++cas_wifi_s2[170]; cas_wifi_s2[171] = v; *(volatile uint32_t *)(s6_img + kMsiAt) = 0;}
+}
+
+// ath11k_pci_msi_enable before ath11k_mhi_start: the MSI capability on, as many vectors as it offers up to 32, all writing
+// to 0xc05ff000 (mapped by the bank like the rest of the window) with data kMsiData + vector; INTx off. 168 the
+// capability's offset | its control word read back << 16, 169 the address low word read back. False: no MSI capability.
+static bool s6_msi_enable(vm_offset_t conf) {
+	uint32_t at = rd(conf, 0x34) & 0xfcu;
+	for (unsigned hops = 0; at && hops < 48 && (rd(conf, at) & 0xffu) != 0x05; ++hops) at = (rd(conf, at) >> 8) & 0xfcu;
+	if (!at || (rd(conf, at) & 0xffu) != 0x05) return false;
+	const uint32_t ctl = rd(conf, at) >> 16, mmc = (ctl >> 1) & 7u, mme = mmc < 5 ? mmc : 5;
+	const bool is64 = ctl & 0x80u;
+	wr(conf, at + 4, (uint32_t)(kImagePa + kMsiAt));
+	if (is64) wr(conf, at + 8, 0);
+	wr(conf, at + (is64 ? 12 : 8), kMsiData);                                   // data; the next 16 bits are reserved
+	wr(conf, at, (rd(conf, at) & 0xffffu) | (((ctl & ~0x70u) | mme << 4 | 1u) << 16));
+	wr(conf, 0x04, rd(conf, 0x04) | 0x400u);                                    // INTx disable
+	cas_wifi_s2[168] = at | (rd(conf, at) >> 16) << 16;
+	cas_wifi_s2[169] = rd(conf, at + 4);
+	return true;
+}
 
 static void s6_rows(void) {
 	const int step = cas_wifi_step;
@@ -593,7 +621,7 @@ static void s6_ack(void) {
 }
 
 static void s6_idle(unsigned ms) {
-	for (unsigned i = 0; i < ms; ++i) {s6_ack(); IOSleep(1);}
+	for (unsigned i = 0; i < ms; ++i) {s6_ack(); s6_msi(); IOSleep(1);}
 }
 
 // Step 18's second half, on the zeroed area behind the image: everything MHI reads from the host (mhi_init_dev_ctxt,
@@ -686,18 +714,19 @@ static void stage6(vm_offset_t win, uint32_t bhi, uint32_t bhie) {
 	s2_enter(25);
 	unsigned ms = 0;
 	uint32_t status = 0;
-	// Until READY, BAR registers only (no window access while SBL starts): 144..175, up to 8 entries of 4 words, one each time
+	// Until READY, BAR registers only (no window access while SBL starts): 144..167, up to 6 entries of 4 words, one each time
 	// the set changes (the first at entry): ms | EXECENV << 24, BHI_ERRCODE, BHI_STATUS, MHISTATUS.
 	unsigned traced = 0;
 	uint32_t last[3] = {~0u, ~0u, ~0u}, last_ee = ~0u;
 	for (; ms < 20000; ++ms) {
 		status = rd(win, kMhiStatus);
 		const uint32_t ee = rd(win, bhi + kBhiExecEnv), err = rd(win, bhi + kBhiErrCode), st = rd(win, bhi + kBhiStatus);
-		if (traced < 8 && (ee != last_ee || err != last[0] || st != last[1] || status != last[2])) {
+		if (traced < 6 && (ee != last_ee || err != last[0] || st != last[1] || status != last[2])) {
 			cas_wifi_s2[144 + 4 * traced] = ms | (ee & 0xffu) << 24; cas_wifi_s2[145 + 4 * traced] = err;
 			cas_wifi_s2[146 + 4 * traced] = st; cas_wifi_s2[147 + 4 * traced] = status;
 			++traced; last_ee = ee; last[0] = err; last[1] = st; last[2] = status;
 		}
+		s6_msi();
 		if (s6_syserr(status) || (status != 0xffffffffu && (status & 1u) && !(rd(win, kMhiCtrl) & 2u))) break;
 		IOSleep(1);
 	}
@@ -934,6 +963,7 @@ static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offse
 	}
 
 	if (mode >= 6 && !s6_tables(image, cb, smmu_all, bank)) return;
+	if (mode >= 6) {s6_img = image; if (!s6_msi_enable(conf)) cas_wifi_s2[168] = 0xffffffffu;}
 
 	s2_enter(19);
 	const uint32_t ee = rd(bar, bhi + kBhiExecEnv), state = (rd(bar, kMhiStatus) >> 8) & 0xff;
