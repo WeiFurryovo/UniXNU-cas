@@ -51,7 +51,7 @@ extern void IODelay(unsigned microseconds);
 char cas_wifi_short[3][48];
 volatile uint32_t cas_wifi_state[32];
 volatile int32_t cas_wifi_step;
-volatile uint32_t cas_wifi_s2[144];
+volatile uint32_t cas_wifi_s2[176];
 
 enum {
 	kGcc = 0x00100000, kTlmmNorth = 0x0f900000, kSmmu = 0x15000000, kParf = 0x01c00000, kPhy = 0x01c06000,
@@ -345,7 +345,7 @@ static void stage4(vm_offset_t parf, vm_offset_t dbi, vm_offset_t atu, vm_offset
 // The SoC reset before the doorbell (step 23): 76 WLAON_SOC_RESET_CAUSE (bits 27:0; bit 28 the command register and bit 29
 // BAR0 had to be put back), 77 MHISTATUS right after the global reset, 78 MHISTATUS after MHICTRL reset | ms it took << 16,
 // 79 WLAON_WARM_SW_ENTRY before it was cleared; 70 BHI ERRDBG2 whenever ERRDBG1 is read.
-// Right after the BHI poll (cnss2's PBL dump): 80 TCSR_PBL_LOGGING, 81 PBL_WLAN_BOOT_CFG, 82 PBL_BOOTSTRAP_STATUS, 83 ERRDBG3,
+// Right after the BHI poll (stage 6: once it is done; cnss2's PBL dump): 80 TCSR_PBL_LOGGING, 81 PBL_WLAN_BOOT_CFG, 82 PBL_BOOTSTRAP_STATUS, 83 ERRDBG3,
 // 84..103 PBL's SRAM log at 0x1403d58.
 // cas-wifi-fault=1 (the bank faults every access instead of passing it through): 104..111, see step 19. Without it 110/111
 // are QFPROM_PWR_CTRL as found and after the SoC reset, each before it is cleared.
@@ -450,6 +450,14 @@ static bool chip_sw_reset(vm_offset_t win, vm_offset_t bar, vm_offset_t conf, ui
 	if ((rd(conf, 0x04) & 0x6u) != 0x6u) {wr(conf, 0x04, (rd(conf, 0x04) & 0xffffu) | 0x6u); cas_wifi_s2[76] |= 1u << 28;}
 	if ((rd(conf, 0x10) & ~0xfu) != kMem) {wr(conf, 0x10, kMem); wr(conf, 0x14, 0); cas_wifi_s2[76] |= 1u << 29;}
 	return settle < 1000 && rd(bar, bhi + kBhiExecEnv) == 0;
+}
+
+// cnss2's cnss_pci_dump_qca6390_sram_mem: TCSR_PBL_LOGGING (80), PBL_WLAN_BOOT_CFG (81), PBL_BOOTSTRAP_STATUS (82), BHI
+// ERRDBG3 (83) and PBL's log, 80 bytes of SRAM at 0x1403d58 (84..103).
+static void pbl_dump(vm_offset_t win, vm_offset_t bar, uint32_t bhi) {
+	cas_wifi_s2[80] = chip_rd(win, 0x1b000f8); cas_wifi_s2[81] = chip_rd(win, 0x1e22b34);
+	cas_wifi_s2[82] = chip_rd(win, 0x1910008); cas_wifi_s2[83] = rd(bar, bhi + kBhiErrDbg1 + 8);
+	for (unsigned i = 0; i < 20; ++i) cas_wifi_s2[84 + i] = chip_rd(win, 0x1403d58 + 4 * i);
 }
 
 // mhi_fw_load_bhi: the image's address and size, then a nonzero session id in the doorbell; BHI_STATUS polled for 20 s.
@@ -678,18 +686,19 @@ static void stage6(vm_offset_t win, uint32_t bhi, uint32_t bhie) {
 	s2_enter(25);
 	unsigned ms = 0;
 	uint32_t status = 0;
-	// Until READY: 113 BHI_ERRCODE at entry, 114 the ms of the first change of ERRCODE, BHI_STATUS or EXECENV | which << 16
-	// (1, 2, 4; 0xffff no change). Both are overwritten with CHDBOFF/ERDBOFF once READY comes.
-	const uint32_t err0 = rd(win, bhi + kBhiErrCode), st0 = rd(win, bhi + kBhiStatus), ee0 = rd(win, bhi + kBhiExecEnv);
-	cas_wifi_s2[113] = err0; cas_wifi_s2[114] = 0xffff;
+	// Until READY, BAR registers only (no window access while SBL starts): 144..175, up to 8 entries of 4 words, one each time
+	// the set changes (the first at entry): ms | EXECENV << 24, BHI_ERRCODE, BHI_STATUS, MHISTATUS.
+	unsigned traced = 0;
+	uint32_t last[3] = {~0u, ~0u, ~0u}, last_ee = ~0u;
 	for (; ms < 20000; ++ms) {
 		status = rd(win, kMhiStatus);
-		if (s6_syserr(status) || (status != 0xffffffffu && (status & 1u) && !(rd(win, kMhiCtrl) & 2u))) break;
-		if (cas_wifi_s2[114] == 0xffff) {
-			const uint32_t which = (rd(win, bhi + kBhiErrCode) != err0) | (rd(win, bhi + kBhiStatus) != st0) << 1 |
-			    (rd(win, bhi + kBhiExecEnv) != ee0) << 2;
-			if (which) cas_wifi_s2[114] = ms | which << 16;
+		const uint32_t ee = rd(win, bhi + kBhiExecEnv), err = rd(win, bhi + kBhiErrCode), st = rd(win, bhi + kBhiStatus);
+		if (traced < 8 && (ee != last_ee || err != last[0] || st != last[1] || status != last[2])) {
+			cas_wifi_s2[144 + 4 * traced] = ms | (ee & 0xffu) << 24; cas_wifi_s2[145 + 4 * traced] = err;
+			cas_wifi_s2[146 + 4 * traced] = st; cas_wifi_s2[147 + 4 * traced] = status;
+			++traced; last_ee = ee; last[0] = err; last[1] = st; last[2] = status;
 		}
+		if (s6_syserr(status) || (status != 0xffffffffu && (status & 1u) && !(rd(win, kMhiCtrl) & 2u))) break;
 		IOSleep(1);
 	}
 	cas_wifi_s2[112] = (status & 0xffffu) | (ms < 0xffff ? ms : 0xffff) << 16;
@@ -931,14 +940,12 @@ static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offse
 	if (ee != 0 || state == 0xff) {s5_done(-19, bar, bhi); return;}
 	s5_done(19, bar, bhi);
 	const uint32_t raw = bhi_load(bar, bhi, kImagePa);
-	// cnss2's cnss_pci_dump_qca6390_sram_mem, at once: TCSR_PBL_LOGGING (80), PBL_WLAN_BOOT_CFG (81), PBL_BOOTSTRAP_STATUS (82),
-	// BHI ERRDBG3 (83) and PBL's log, 80 bytes of SRAM at 0x1403d58 (84..103).
-	cas_wifi_s2[80] = chip_rd(win, 0x1b000f8); cas_wifi_s2[81] = chip_rd(win, 0x1e22b34);
-	cas_wifi_s2[82] = chip_rd(win, 0x1910008); cas_wifi_s2[83] = rd(bar, bhi + kBhiErrDbg1 + 8);
-	for (unsigned i = 0; i < 20; ++i) cas_wifi_s2[84 + i] = chip_rd(win, 0x1403d58 + 4 * i);
+	// cnss2's PBL dump (pbl_dump); stage 6 takes it after it is done instead: it goes through the register window, which
+	// nothing else touches while SBL starts.
 	const int bhi_step = cas_wifi_s2[53] == 20000 ? -21 : raw >> 30 == 3 ? -20 : 20;
+	if (!(bhi_step == 20 && mode >= 6)) pbl_dump(win, bar, bhi);
 	s5_done(bhi_step, bar, bhi);
-	if (bhi_step == 20 && mode >= 6) stage6(win, bhi, cas_wifi_s2[36]);
+	if (bhi_step == 20 && mode >= 6) {stage6(win, bhi, cas_wifi_s2[36]); pbl_dump(win, bar, bhi);}
 	else if (bhi_step == 20) {
 		unsigned wait = 0;
 		for (; wait < 3000 && rd(bar, bhi + kBhiExecEnv) == 0; ++wait) IOSleep(1);

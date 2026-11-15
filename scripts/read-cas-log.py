@@ -21,9 +21,10 @@ BLOCKS = 33
 # userdata on this board: LUN0, first LBA 0x2c0000, last 0x3b4b7fa (4096-byte LBAs). The log is its last 8192 blocks.
 PART_FIRST, PART_LAST, LOG_BLOCKS = 0x2c0000, 0x3b4b7fa, 8192
 LOG_FIRST = PART_LAST + 1 - LOG_BLOCKS
-# Header version 2 carried 64 Wi-Fi words, version 3 80, version 4 112, version 5 144.
+# Header version 2 carried 64 Wi-Fi words, version 3 80, version 4 112, version 5 144, version 6 176.
 HEADERS = {2: struct.Struct('<8sIIQQII32I64I'), 3: struct.Struct('<8sIIQQII32I80I'),
-           4: struct.Struct('<8sIIQQII32I112I'), 5: struct.Struct('<8sIIQQII32I144I')}
+           4: struct.Struct('<8sIIQQII32I112I'), 5: struct.Struct('<8sIIQQII32I144I'),
+           6: struct.Struct('<8sIIQQII32I176I')}
 
 
 def read_adb(serial, path):
