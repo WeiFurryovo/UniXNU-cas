@@ -347,7 +347,8 @@ static void stage4(vm_offset_t parf, vm_offset_t dbi, vm_offset_t atu, vm_offset
 // 79 WLAON_WARM_SW_ENTRY before it was cleared; 70 BHI ERRDBG2 whenever ERRDBG1 is read.
 // Right after the BHI poll (cnss2's PBL dump): 80 TCSR_PBL_LOGGING, 81 PBL_WLAN_BOOT_CFG, 82 PBL_BOOTSTRAP_STATUS, 83 ERRDBG3,
 // 84..103 PBL's SRAM log at 0x1403d58.
-// cas-wifi-fault=1 (the bank faults every access instead of passing it through): 104..111, see step 19.
+// cas-wifi-fault=1 (the bank faults every access instead of passing it through): 104..111, see step 19. Without it 110/111
+// are QFPROM_PWR_CTRL as found and after the SoC reset, each before it is cleared.
 // Raw words after the doorbell: 68 the first nonzero BHI_STATUS and 69 its ms (ffff none), 75 all-ones reads while polling;
 // 10 s after the poll 71 the endpoint's command register, 72 its BAR0, 73 the root port's link control/status, 74 PARF LTSSM.
 // Steps: 17 stream matched, 18 image placed and bus mastering on, 19 doorbell rung, 20 BHI success, 21 PBL reports SBL.
@@ -420,7 +421,11 @@ static bool chip_sw_reset(vm_offset_t win, vm_offset_t bar, vm_offset_t conf, ui
 	chip_wr(win, 0x1e402bc, chip_rd(win, 0x1e402bc) | 0x10u);
 	IOSleep(5);
 	chip_wr(win, 0x1e08228, 0xffffffffu);
-	chip_wr(win, 0x1f8031c, chip_rd(win, 0x1f8031c) & ~0x4u);
+	// cnss_pci_set_wlaon_pwr_ctrl(false, false): the QFPROM blow supply and its shutdown enable off. ath11k clears only the
+	// blow supply; cnss sets the shutdown enable when it powers the chip down. Word 110 as found; again after the SoC reset
+	// (111, before it is cleared once more).
+	cas_wifi_s2[110] = chip_rd(win, 0x1f8031c);
+	chip_wr(win, 0x1f8031c, cas_wifi_s2[110] & ~0x5u);
 	chip_wr(win, 0x360, 0); chip_wr(win, 0x368, 0); chip_wr(win, 0x394, 0); chip_wr(win, 0x39c, 0);
 	cas_wifi_s2[79] = chip_rd(win, 0x1f80504);
 	IOSleep(10);
@@ -438,6 +443,8 @@ static bool chip_sw_reset(vm_offset_t win, vm_offset_t bar, vm_offset_t conf, ui
 	unsigned settle = 0;
 	for (; settle < 1000 && ((rd(bar, 0x38) & 0x2u) || rd(bar, kMhiStatus) == 0xffffffffu); ++settle) IOSleep(1);
 	cas_wifi_s2[78] = (rd(bar, kMhiStatus) & 0xffffu) | settle << 16;
+	cas_wifi_s2[111] = chip_rd(win, 0x1f8031c);
+	chip_wr(win, 0x1f8031c, cas_wifi_s2[111] & ~0x5u);
 	// The endpoint's command register and BAR0 survive a SoC reset in ath11k's view; if either did not, they go back and
 	// bit 28/29 of word 76 says so.
 	if ((rd(conf, 0x04) & 0x6u) != 0x6u) {wr(conf, 0x04, (rd(conf, 0x04) & 0xffffu) | 0x6u); cas_wifi_s2[76] |= 1u << 28;}
@@ -671,9 +678,18 @@ static void stage6(vm_offset_t win, uint32_t bhi, uint32_t bhie) {
 	s2_enter(25);
 	unsigned ms = 0;
 	uint32_t status = 0;
+	// Until READY: 113 BHI_ERRCODE at entry, 114 the ms of the first change of ERRCODE, BHI_STATUS or EXECENV | which << 16
+	// (1, 2, 4; 0xffff no change). Both are overwritten with CHDBOFF/ERDBOFF once READY comes.
+	const uint32_t err0 = rd(win, bhi + kBhiErrCode), st0 = rd(win, bhi + kBhiStatus), ee0 = rd(win, bhi + kBhiExecEnv);
+	cas_wifi_s2[113] = err0; cas_wifi_s2[114] = 0xffff;
 	for (; ms < 20000; ++ms) {
 		status = rd(win, kMhiStatus);
 		if (s6_syserr(status) || (status != 0xffffffffu && (status & 1u) && !(rd(win, kMhiCtrl) & 2u))) break;
+		if (cas_wifi_s2[114] == 0xffff) {
+			const uint32_t which = (rd(win, bhi + kBhiErrCode) != err0) | (rd(win, bhi + kBhiStatus) != st0) << 1 |
+			    (rd(win, bhi + kBhiExecEnv) != ee0) << 2;
+			if (which) cas_wifi_s2[114] = ms | which << 16;
+		}
 		IOSleep(1);
 	}
 	cas_wifi_s2[112] = (status & 0xffffu) | (ms < 0xffff ? ms : 0xffff) << 16;
