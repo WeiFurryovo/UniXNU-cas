@@ -496,7 +496,9 @@ static uint32_t bhi_load(vm_offset_t bar, uint32_t bhi, uint64_t pa) {
 // record, 122/123 the event ring contexts' read pointers, 124..131 ring 0's first 16 events, two a word, each event type << 8 |
 // dword0 bits 31:24 (0x20 state change, 0x40 EE: the new state or environment), 132 the bank's FSR, 133 FAR, 134 CBFRSYNRA,
 // 135 TLBSTATUS | polls << 16 after TLBIALL, 136 SCTLR read back, 137 TXVECSTATUS before the doorbell, 138 TCR, 139 TTBR0,
-// 140 the BHIe entries, 141 event rings recycled, 142/143 step 18's progress (see there).
+// 140 the BHIe entries, 141 event rings recycled, 142/143 step 18's progress (see there). Without cas-wifi-fault, 104..109 are
+// step 24's: 104 TCR2 read back, 105/106 PAR after an ATS1PR of 0xc0000000 (bit 0 set: the bank's own walk faulted), 107 ATSR
+// | polls << 16, 108 ID0, and at the last record 109 FSYNR0 (PLVL bits 1:0, PTWF bit 10).
 //   W6 s<step> r<112> c<115> m<116> x<117>
 //   BIE t<118> m<119> a<120> e<121>
 //   MMU f<FSR> a<FAR> y<CBFRSYNRA> c<SCTLR> v<first events>
@@ -542,7 +544,10 @@ static void s6_snap(void) {
 	if (s6_win) cas_wifi_s2[121] = rd(s6_win, kMhiStatus);
 	cas_wifi_s2[122] = rd(s6_img, kEvCtxAt + 28); cas_wifi_s2[123] = rd(s6_img, kEvCtxAt + kCtx + 28);
 	for (unsigned i = 0; i < 8; ++i) cas_wifi_s2[124 + i] = s6_event(kEvRing0At + 32 * i) | s6_event(kEvRing0At + 32 * i + 16) << 16;
-	if (s6_cb) {cas_wifi_s2[132] = rd(s6_cb, 0x58); cas_wifi_s2[133] = rd(s6_cb, 0x60); cas_wifi_s2[134] = rd(s6_smmu_all, s6_frsyn);}
+	if (s6_cb) {
+		cas_wifi_s2[132] = rd(s6_cb, 0x58); cas_wifi_s2[133] = rd(s6_cb, 0x60); cas_wifi_s2[134] = rd(s6_smmu_all, s6_frsyn);
+		cas_wifi_s2[109] = rd(s6_cb, 0x68);
+	}
 }
 
 static void s6_done(int step, uint32_t bhi) {
@@ -615,7 +620,8 @@ static bool s6_place(vm_offset_t img) {
 	    rd(img, kEvCtxAt + kCtx + 20) == 256 * 16 && rd(img, kCmdCtxAt + 12) == (uint32_t)(kImagePa + kCmdRingAt);
 }
 
-// Step 24, arm_smmu_init_context_bank's stage 1 fields for an AArch64-format bank: TCR2 (PASize 32 bits), TTBR0 with ASID
+// Step 24, arm_smmu_init_context_bank's stage 1 fields for an AArch64-format bank: TCR2 (PASize 32 bits; SEP upstream, as
+// Linux writes it: SEP 0 makes VA bit 31 the sign bit, so 0xc0000000 went to the disabled TTBR1 and faulted), TTBR0 with ASID
 // 0, TTBR1 0, MAIR0, TCR (T0SZ 32: the walk starts at level 1; 4 KiB granule; T1SZ 32 with EPD1), TLBIALL and TLBSYNC, then
 // SCTLR. The tables are written and read back first.
 static bool s6_tables(vm_offset_t img, vm_offset_t cb, vm_offset_t smmu_all, unsigned bank) {
@@ -628,7 +634,7 @@ static bool s6_tables(vm_offset_t img, vm_offset_t cb, vm_offset_t smmu_all, uns
 	bool ok = rd(img, kL1At + 24) == l1 && rd(img, kL1At + 28) == 0;
 	for (unsigned i = 0; i < 3; ++i) ok = ok && rd(img, kL2At + 8 * i) == ((uint32_t)(kImagePa + i * 0x200000u) | 0x441u);
 	wr(cb, 0, 0);
-	wr(cb, 0x10, 0);                                                            // TCR2
+	wr(cb, 0x10, 7u << 15);                                                     // TCR2: SEP upstream, PASize 32 bits
 	wr(cb, 0x20, (uint32_t)(kImagePa + kL1At)); wr(cb, 0x24, 0);               // TTBR0
 	wr(cb, 0x28, 0); wr(cb, 0x2c, 0);                                           // TTBR1
 	wr(cb, 0x38, 0x44u); wr(cb, 0x3c, 0);                                       // MAIR0/1: attribute 0 normal non-cacheable
@@ -639,11 +645,23 @@ static bool s6_tables(vm_offset_t img, vm_offset_t cb, vm_offset_t smmu_all, uns
 	unsigned polls = 0;
 	for (; polls < 1000 && (rd(cb, 0x7f4) & 1u); ++polls) IODelay(1);
 	cas_wifi_s2[135] = rd(cb, 0x7f4) | polls << 16;
-	cas_wifi_s2[138] = rd(cb, 0x30); cas_wifi_s2[139] = rd(cb, 0x20);
-	ok = ok && polls < 1000 && cas_wifi_s2[138] == 0x00a00020u && cas_wifi_s2[139] == (uint32_t)(kImagePa + kL1At);
+	cas_wifi_s2[138] = rd(cb, 0x30); cas_wifi_s2[139] = rd(cb, 0x20); cas_wifi_s2[104] = rd(cb, 0x10);
+	ok = ok && polls < 1000 && cas_wifi_s2[138] == 0x00a00020u && cas_wifi_s2[139] == (uint32_t)(kImagePa + kL1At) &&
+	    cas_wifi_s2[104] == 7u << 15;
 	if (ok) wr(cb, 0, 0x27u);                                                   // M, TRE, AFE, CFRE
 	cas_wifi_s2[136] = rd(cb, 0);
 	ok = ok && cas_wifi_s2[136] == 0x27u;
+	// arm_smmu_iova_to_phys_hard: the bank translates the image's first page for the CPU, so a walk that does not work shows
+	// before the endpoint tries it (PAR bit 0). A bank without the operation ignores the write and PAR stays as it was.
+	if (ok) {
+		cas_wifi_s2[108] = rd(smmu_all, 0x20);
+		*(volatile uint64_t *)(cb + 0x800) = kImagePa;                          // ATS1PR
+		__asm__ volatile("dsb sy" ::: "memory");
+		for (polls = 0; polls < 1000 && (rd(cb, 0x8f0) & 1u); ++polls) IODelay(1);
+		cas_wifi_s2[107] = rd(cb, 0x8f0) | polls << 16;
+		cas_wifi_s2[105] = rd(cb, 0x50); cas_wifi_s2[106] = rd(cb, 0x54);
+		wr(cb, 0x58, rd(cb, 0x58));
+	}
 	s5_done(ok ? 24 : -24, 0, 0);
 	return ok;
 }
