@@ -497,7 +497,7 @@ static uint32_t bhi_load(vm_offset_t bar, uint32_t bhi, uint64_t pa) {
 // dword0 bits 31:24 (0x20 state change, 0x40 EE: the new state or environment), 132 the bank's FSR, 133 FAR, 134 CBFRSYNRA,
 // 135 TLBSTATUS | polls << 16 after TLBIALL, 136 SCTLR read back, 137 TXVECSTATUS before the doorbell, 138 TCR, 139 TTBR0,
 // 140 the BHIe entries, 141 event rings recycled, 142/143 step 18's progress (see there). Without cas-wifi-fault, 104..109 are
-// step 24's: 104 TCR2 read back, 105/106 PAR after an ATS1PR of 0xc0000000 (bit 0 set: the bank's own walk faulted), 107 ATSR
+// step 24's: 104 TCR2 read back (0x38060 on cas: TBI0/1 set by themselves), 105/106 PAR after an ATS1PR of 0xc0000000 (bit 0 set: the bank's own walk faulted), 107 ATSR
 // | polls << 16, 108 ID0, and at the last record 109 FSYNR0 (PLVL bits 1:0, PTWF bit 10).
 //   W6 s<step> r<112> c<115> m<116> x<117>
 //   BIE t<118> m<119> a<120> e<121>
@@ -647,7 +647,7 @@ static bool s6_tables(vm_offset_t img, vm_offset_t cb, vm_offset_t smmu_all, uns
 	cas_wifi_s2[135] = rd(cb, 0x7f4) | polls << 16;
 	cas_wifi_s2[138] = rd(cb, 0x30); cas_wifi_s2[139] = rd(cb, 0x20); cas_wifi_s2[104] = rd(cb, 0x10);
 	ok = ok && polls < 1000 && cas_wifi_s2[138] == 0x00a00020u && cas_wifi_s2[139] == (uint32_t)(kImagePa + kL1At) &&
-	    cas_wifi_s2[104] == 7u << 15;
+	    (cas_wifi_s2[104] & 0x38007u) == 7u << 15;                              // SEP and PASize; TBI0/1 (bits 5, 6) read as set
 	if (ok) wr(cb, 0, 0x27u);                                                   // M, TRE, AFE, CFRE
 	cas_wifi_s2[136] = rd(cb, 0);
 	ok = ok && cas_wifi_s2[136] == 0x27u;
