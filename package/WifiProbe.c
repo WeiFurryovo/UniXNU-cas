@@ -9,6 +9,8 @@
 // cas-wifi=4: stages 2 and 3, then stage 4: BAR0 placed and the chip's MHI/BHI registers read.
 // cas-wifi=5: stages 2-4, then stage 5: the endpoint's SMMU stream, bus mastering and MHI's first image load (PBL -> SBL).
 // cas-wifi=6: stage 5 behind SMMU page tables, then stage 6: MHI's contexts, M0 and the full image over BHIe (SBL -> AMSS).
+// cas-wifi=7: stages 2-4 and stage 5's stream, then stage 7: a 128 MiB DMA window behind the tables, and the Wi-Fi module's
+// ath11k (WifiAth11k.c) on the endpoint.
 //
 // The addresses are UniXNU-alioth's (package/alioth_pcie.c, from gcc-kona.c and its own device tree); cas's live FDT has the
 // same qcom,pcie@1c00000 node, pads and SMMU. Only blocks that answer while the controller is collapsed are read: the clock
@@ -666,19 +668,21 @@ static bool s6_place(vm_offset_t img) {
 // Step 24, arm_smmu_init_context_bank's stage 1 fields for an AArch64-format bank: TCR2 (PASize 32 bits; SEP upstream, as
 // Linux writes it: SEP 0 makes VA bit 31 the sign bit, so 0xc0000000 went to the disabled TTBR1 and faulted), TTBR0 with ASID
 // 0, TTBR1 0, MAIR0, TCR (T0SZ 32: the walk starts at level 1; 4 KiB granule; T1SZ 32 with EPD1), TLBIALL and TLBSYNC, then
-// SCTLR. The tables are written and read back first.
-static bool s6_tables(vm_offset_t img, vm_offset_t cb, vm_offset_t smmu_all, unsigned bank) {
+// SCTLR. The tables are written and read back first: level 1 at tables (physical tables_pa), level 2 the page after it, blocks
+// 2 MiB blocks from 0xc0000000 up mapping to themselves.
+static bool s6_tables(vm_offset_t tables, uint64_t tables_pa, unsigned blocks, vm_offset_t cb, vm_offset_t smmu_all,
+    unsigned bank) {
 	s2_enter(24);
 	s6_cb = cb; s6_smmu_all = smmu_all; s6_frsyn = 4096 + 0x400 + 4 * bank;
-	const uint32_t l1 = (uint32_t)(kImagePa + kL2At) | 3u;
-	put64(img, kL1At + 8 * 3, l1);
-	for (unsigned i = 0; i < 3; ++i) put64(img, kL2At + 8 * i, (uint32_t)(kImagePa + i * 0x200000u) | 0x441u);
+	const uint32_t l1 = (uint32_t)(tables_pa + 0x1000) | 3u;
+	put64(tables, 8 * 3, l1);
+	for (unsigned i = 0; i < blocks; ++i) put64(tables, 0x1000 + 8 * i, (uint32_t)(kImagePa + i * 0x200000u) | 0x441u);
 	__asm__ volatile("dsb sy" ::: "memory");
-	bool ok = rd(img, kL1At + 24) == l1 && rd(img, kL1At + 28) == 0;
-	for (unsigned i = 0; i < 3; ++i) ok = ok && rd(img, kL2At + 8 * i) == ((uint32_t)(kImagePa + i * 0x200000u) | 0x441u);
+	bool ok = rd(tables, 24) == l1 && rd(tables, 28) == 0;
+	for (unsigned i = 0; i < blocks; ++i) ok = ok && rd(tables, 0x1000 + 8 * i) == ((uint32_t)(kImagePa + i * 0x200000u) | 0x441u);
 	wr(cb, 0, 0);
 	wr(cb, 0x10, 7u << 15);                                                     // TCR2: SEP upstream, PASize 32 bits
-	wr(cb, 0x20, (uint32_t)(kImagePa + kL1At)); wr(cb, 0x24, 0);               // TTBR0
+	wr(cb, 0x20, (uint32_t)tables_pa); wr(cb, 0x24, 0);                        // TTBR0
 	wr(cb, 0x28, 0); wr(cb, 0x2c, 0);                                           // TTBR1
 	wr(cb, 0x38, 0x44u); wr(cb, 0x3c, 0);                                       // MAIR0/1: attribute 0 normal non-cacheable
 	wr(cb, 0x30, 0x00a00020u);                                                  // TCR
@@ -689,7 +693,7 @@ static bool s6_tables(vm_offset_t img, vm_offset_t cb, vm_offset_t smmu_all, uns
 	for (; polls < 1000 && (rd(cb, 0x7f4) & 1u); ++polls) IODelay(1);
 	cas_wifi_s2[135] = rd(cb, 0x7f4) | polls << 16;
 	cas_wifi_s2[138] = rd(cb, 0x30); cas_wifi_s2[139] = rd(cb, 0x20); cas_wifi_s2[104] = rd(cb, 0x10);
-	ok = ok && polls < 1000 && cas_wifi_s2[138] == 0x00a00020u && cas_wifi_s2[139] == (uint32_t)(kImagePa + kL1At) &&
+	ok = ok && polls < 1000 && cas_wifi_s2[138] == 0x00a00020u && cas_wifi_s2[139] == (uint32_t)tables_pa &&
 	    (cas_wifi_s2[104] & 0x38007u) == 7u << 15;                              // SEP and PASize; TBI0/1 (bits 5, 6) read as set
 	if (ok) wr(cb, 0, 0x27u);                                                   // M, TRE, AFE, CFRE
 	cas_wifi_s2[136] = rd(cb, 0);
@@ -807,6 +811,45 @@ static void stage6(vm_offset_t win, uint32_t bhi, uint32_t bhie) {
 	s6_done(ee == 2 && !s6_syserr(status) ? 29 : -29, bhi);
 }
 
+// ---- stage 7 ----------------------------------------------------------------------------------------------------------
+// cas-wifi=7 runs stages 2-4 and stage 5's stream (step 17, after PARF's BDF-to-SID table), then hands the endpoint to the
+// Wi-Fi module's ath11k (WifiAth11k.c), which does what stages 5 and 6 did by hand (SoC reset, MSI, BHI, BHIe) and the rest.
+// Here only what Linux's platform gives ath11k_pci:
+//  - 18 the DMA window: 128 MiB of the DDR at 0xc0000000 that nothing else uses (see stage 5), mapped normal non-cacheable
+//    (ml_io_map_unmappable with VM_WIMG_WCOMB: unaligned accesses are allowed there, unlike device memory, and packet
+//    bytes are copied with memcpy), with the two table pages behind it (0xc8000000, 0xc8001000) in the same mapping; the
+//    root port's and the endpoint's memory decoding and bus mastering on.
+//  - 23 the whole 1 MiB BAR mapped (ath11k's register window starts at 0x80000); no reset here, ath11k_pci_power_up makes its own.
+//  - 24 the bank translating through its own tables, as in stage 6, now 64 blocks of 2 MiB: the endpoint reaches the window
+//    and nothing else, the tables included.
+// Then WifiAth11k.c runs the module on this thread and does not come back. Words and rows from then on: see there.
+enum {kDmaBytes = 128u << 20, kDmaBlocks = kDmaBytes >> 21};
+void cas_wifi_ath11k(vm_offset_t bar, vm_offset_t conf, vm_offset_t dma, uint64_t dma_pa, uint32_t dma_bytes, vm_offset_t cb,
+    vm_offset_t frsyn);
+
+static void stage7(vm_offset_t dbi, vm_offset_t conf, vm_offset_t bar, vm_offset_t smmu_all, vm_offset_t cb, unsigned bank) {
+	s2_enter(18);
+	const vm_offset_t dma = ml_io_map_unmappable(kImagePa, kDmaBytes + 0x2000, 0x6 /* VM_WIMG_WCOMB */);
+	if (!dma) {s5_done(-18, bar, 0); return;}
+	cas_wifi_s2[47] = (uint32_t)kImagePa; cas_wifi_s2[48] = kDmaBytes;
+	for (uint32_t i = 0; i < 0x2000; i += 4) *(volatile uint32_t *)(dma + kDmaBytes + i) = 0;
+	wr(dbi, 0x8bc, rd(dbi, 0x8bc) | 1u);
+	wr(dbi, 0x04, (rd(dbi, 0x04) & 0xffffu) | 0x6u);                             // root port: memory, bus master
+	wr(dbi, 0x8bc, rd(dbi, 0x8bc) & ~1u);
+	wr(conf, 0x04, (rd(conf, 0x04) & 0xffffu) | 0x6u);                          // endpoint: memory, bus master
+	cas_wifi_s2[56] = rd(conf, 0x04); cas_wifi_s2[58] = rd(dbi, 0x04);
+	if ((cas_wifi_s2[56] & 0x6u) != 0x6u || (cas_wifi_s2[58] & 0x6u) != 0x6u) {s5_done(-18, bar, 0); return;}
+	s5_done(18, bar, 0);
+
+	s2_enter(23);
+	const vm_offset_t win = ml_io_map_unmappable(kMem, 0x100000, 0x7 /* VM_WIMG_IO */);
+	if (!win) {s5_done(-23, bar, 0); return;}
+	s5_done(23, bar, 0);
+
+	if (!s6_tables(dma + kDmaBytes, kImagePa + kDmaBytes, kDmaBlocks, cb, smmu_all, bank)) return;
+	cas_wifi_ath11k(win, conf, dma, kImagePa, kDmaBytes, cb, smmu_all + s6_frsyn);
+}
+
 static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offset_t bar, unsigned mode) {
 	const uint32_t bhi = cas_wifi_s2[35];
 	cas_wifi_s2[57] = rd(parf, kParfBdfToSidCfg);
@@ -884,6 +927,7 @@ static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offse
 	}
 	if (!matched) {s5_done(-17, bar, 0); return;}
 	s5_done(17, bar, 0);
+	if (mode >= 7) {stage7(dbi, conf, bar, smmu_all, cb, bank); return;}
 
 	s2_enter(18);
 	const uint64_t pa = kImagePa;
@@ -962,7 +1006,7 @@ static void stage5(vm_offset_t parf, vm_offset_t dbi, vm_offset_t conf, vm_offse
 		if (rd(cb, 0) != 0 || !chip_sw_reset(win, bar, conf, bhi)) {s5_done(-23, bar, bhi); return;}
 	}
 
-	if (mode >= 6 && !s6_tables(image, cb, smmu_all, bank)) return;
+	if (mode >= 6 && !s6_tables(image + kL1At, kImagePa + kL1At, 3, cb, smmu_all, bank)) return;
 	if (mode >= 6) {s6_img = image; if (!s6_msi_enable(conf)) cas_wifi_s2[168] = 0xffffffffu;}
 
 	s2_enter(19);
@@ -1130,7 +1174,7 @@ static void stage2(void *argument, int result) {
 
 void cas_wifi_probe(void) {
 	unsigned mode = 0;
-	if (!PE_parse_boot_argn("cas-wifi", &mode, sizeof(mode)) || mode < 1 || mode > 6) return;
+	if (!PE_parse_boot_argn("cas-wifi", &mode, sizeof(mode)) || mode < 1 || mode > 7) return;
 
 	gcc = ml_io_map(kGcc, 0x100000);
 	tlmm = ml_io_map(kTlmmNorth, 0x80000);

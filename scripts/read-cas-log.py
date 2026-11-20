@@ -2,12 +2,13 @@
 """Read package/CasLog.c's diagnostic log (sheng-log=1) back through TWRP and decode it.
 
 The phone must be in TWRP with adb up (`fastboot boot` of the recovery image is enough; nothing is flashed). The window is the
-last 8192 blocks of userdata; only its first 33 blocks are read, with dd on the partition node, so the source is never written.
+last 8192 blocks of userdata; only its first 41 blocks are read, with dd on the partition node, so the source is never written.
 
   read-cas-log.py --serial 897dea45 --out ../attempts/<name>-log
   read-cas-log.py --image log.bin --out ../attempts/<name>-log
 
-Writes <out>/log.bin (the 33 raw blocks), header.txt, msgbuf.txt. Exit 0 decoded, 2 the read failed, 3 no header there,
+Writes <out>/log.bin (the 41 raw blocks), header.txt, msgbuf.txt and, from header version 7 with lines logged, wifi.txt
+(WifiAth11k.c's lines in sequence order). Exit 0 decoded, 2 the read failed, 3 no header there,
 4 the header's LBA is not where it was read from.
 """
 import argparse
@@ -17,14 +18,16 @@ import sys
 from pathlib import Path
 
 BLOCK = 4096
-BLOCKS = 33
+BLOCKS = 41
+LINE_FIRST, LINE_SLOTS, LINE_BYTES, LINE_COUNT_AT = 33, 256, 128, 1544
 # userdata on this board: LUN0, first LBA 0x2c0000, last 0x3b4b7fa (4096-byte LBAs). The log is its last 8192 blocks.
 PART_FIRST, PART_LAST, LOG_BLOCKS = 0x2c0000, 0x3b4b7fa, 8192
 LOG_FIRST = PART_LAST + 1 - LOG_BLOCKS
-# Header version 2 carried 64 Wi-Fi words, version 3 80, version 4 112, version 5 144, version 6 176.
+# Header version 2 carried 64 Wi-Fi words, version 3 80, version 4 112, version 5 144, version 6 176; version 7 adds the
+# Wi-Fi line count behind the rows (LINE_COUNT_AT) and the lines in blocks 33..40.
 HEADERS = {2: struct.Struct('<8sIIQQII32I64I'), 3: struct.Struct('<8sIIQQII32I80I'),
            4: struct.Struct('<8sIIQQII32I112I'), 5: struct.Struct('<8sIIQQII32I144I'),
-           6: struct.Struct('<8sIIQQII32I176I')}
+           6: struct.Struct('<8sIIQQII32I176I'), 7: struct.Struct('<8sIIQQII32I176I')}
 
 
 def read_adb(serial, path):
@@ -79,6 +82,13 @@ def main():
             ['wifi rows:'] + [f'  {r}' for r in rows[11:] if r]
     (out / 'header.txt').write_text('\n'.join(lines) + '\n')
     (out / 'msgbuf.txt').write_bytes(data[BLOCK:BLOCK + msg_bytes])
+    if version >= 7:
+        count = struct.unpack_from('<I', data, LINE_COUNT_AT)[0]
+        lines.append(f'wifi lines {count}')
+        (out / 'header.txt').write_text('\n'.join(lines) + '\n')
+        slots = [text(data[LINE_FIRST * BLOCK + LINE_BYTES * i:LINE_FIRST * BLOCK + LINE_BYTES * (i + 1)]) for i in range(LINE_SLOTS)]
+        kept = sorted((int(s.split(' ', 1)[0]), s) for s in slots if s and s.split(' ', 1)[0].isdigit())
+        (out / 'wifi.txt').write_text(''.join(s + '\n' for _, s in kept))
     print('\n'.join(lines))
     if first != LOG_FIRST:
         print(f'header LBA {first:#x} is not the window read ({LOG_FIRST:#x})', file=sys.stderr)

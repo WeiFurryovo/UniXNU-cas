@@ -5,7 +5,9 @@
 // that ends at 0x3b0b7fa). Only that window is written; NativeUfs also admits the 256 MiB export region below it, which this
 // writer never touches. scripts/read-cas-log.py reads it back through TWRP.
 //
-// Window layout (4096-byte blocks; header version 6: 176 Wi-Fi words, 5 had 144, 4 112, 3 80, 2 64): 0 the header and the rows, 1..32 the newest 128 KiB of the message buffer, NULs dropped.
+// Window layout (4096-byte blocks; header version 7: 176 Wi-Fi words and the Wi-Fi line count, 6 the words alone, 5 had 144,
+// 4 112, 3 80, 2 64): 0 the header and the rows, 1..32 the newest 128 KiB of the message buffer, NULs dropped, 33..40
+// WifiAth11k.c's lines (cas-wifi=7; 256 slots of 128 bytes, each "<sequence> <ms> <level> <text>").
 // The message blocks are written first and the header last, then a cache flush, so a header always describes blocks that
 // are on the medium. Each boot starts over at sequence 1.
 #include <stdint.h>
@@ -29,12 +31,14 @@ extern char cas_wifi_short[3][48];
 extern volatile int32_t cas_wifi_step;
 extern volatile uint32_t cas_wifi_state[32];
 extern volatile uint32_t cas_wifi_s2[176];
+extern char cas_wifi_lines[256][128];
+extern volatile uint32_t cas_wifi_line_seq;
 
 // The kernel message buffer (bsd/sys/msgbuf.h); only these leading fields are read.
 struct cas_log_msgbuf {int msg_magic, msg_size, msg_bufx, msg_bufr; char *msg_bufc;};
 extern struct cas_log_msgbuf *msgbufp;
 
-enum {kBlock = 4096, kMsgFirst = 1, kMsgBlocks = 32};
+enum {kBlock = 4096, kMsgFirst = 1, kMsgBlocks = 32, kLineFirst = 33, kLineBlocks = 8};
 
 struct cas_log_header {
 	char magic[8];                  // "CASLOG01"
@@ -43,13 +47,16 @@ struct cas_log_header {
 	uint32_t msg_bytes, wifi_step;
 	uint32_t wifi_state[32], wifi_s2[176];
 	char rows[11][48], wifi_rows[3][48];
+	uint32_t wifi_lines;            // lines WifiAth11k.c has logged (version 7)
 };
 _Static_assert(sizeof(struct cas_log_header) <= kBlock, "header block");
 _Static_assert(__builtin_offsetof(struct cas_log_header, rows) == 872, "scripts/read-cas-log.py's HEADER");
+_Static_assert(__builtin_offsetof(struct cas_log_header, wifi_lines) == 1544, "scripts/read-cas-log.py's line count");
+_Static_assert(sizeof(cas_wifi_lines) == kLineBlocks * kBlock, "the line blocks");
 
 // The banner's state for read-back: 1 waiting for the root layout, 2 writing, 3 the window was refused, 4 a write failed.
 volatile uint32_t cas_log_state;
-static uint8_t cas_log_buffer[(kMsgFirst + kMsgBlocks) * kBlock] __attribute__((aligned(kBlock)));
+static uint8_t cas_log_buffer[(kLineFirst + kLineBlocks) * kBlock] __attribute__((aligned(kBlock)));
 
 // The newest bytes of the ring, not the oldest: the buffer is larger than the 128 KiB kept, and a hang's last seconds are
 // what this log is for.
@@ -96,7 +103,7 @@ cas_log_writer(void *argument, int result)
 		}
 		IOSleep(1000);
 	}
-	if (blocks < kMsgFirst + kMsgBlocks) {
+	if (blocks < kLineFirst + kLineBlocks) {
 		cas_log_state = 3;
 		return;
 	}
@@ -107,7 +114,7 @@ cas_log_writer(void *argument, int result)
 
 		memset(h, 0, kBlock);
 		memcpy(h->magic, "CASLOG01", 8);
-		h->version = 6;
+		h->version = 7;
 		h->sequence = ++sequence;
 		absolutetime_to_nanoseconds(mach_absolute_time(), &now);
 		h->uptime_ns = now;
@@ -122,7 +129,9 @@ cas_log_writer(void *argument, int result)
 		}
 		memcpy(h->rows, boot_progress_ext, sizeof(h->rows));
 		memcpy(h->wifi_rows, cas_wifi_short, sizeof(h->wifi_rows));
-		if (!native_ufs_log_write(kMsgFirst, kMsgBlocks, cas_log_buffer + kMsgFirst * kBlock) ||
+		h->wifi_lines = cas_wifi_line_seq;
+		memcpy(cas_log_buffer + kLineFirst * kBlock, cas_wifi_lines, sizeof(cas_wifi_lines));
+		if (!native_ufs_log_write(kMsgFirst, kMsgBlocks + kLineBlocks, cas_log_buffer + kMsgFirst * kBlock) ||
 		    !native_ufs_log_write(0, 1, cas_log_buffer) || !native_ufs_log_sync()) {
 			cas_log_state = 4;
 			return;
