@@ -4,9 +4,10 @@
 // QCA6390 as Linux's ath11k_pci does: its own SoC reset, MSI, MHI boot (amss.bin over BHI and BHIe), QRTR, QMI (host memory,
 // m3.bin, the board file) and WMI, under the original mac80211/cfg80211. This file is the board under it.
 //  - DMA memory is the window at 0xc0000000 that WifiProbe.c maps (normal non-cacheable for the CPU, and for the endpoint
-//    through the bank's own tables, so nothing needs cache maintenance). Its first page is the MSI sink, the rest is handed out
-//    as sheng's WifiProbe.cpp does: buffers of 4 KiB and more at addresses aligned to their size rounded up to a power of two
-//    (the boot loader refuses an image address that is only page aligned).
+//    through the bank's own tables, so nothing needs cache maintenance). Its last page is the MSI sink, the rest is handed out
+//    from the window's start as sheng's WifiProbe.cpp does: buffers of 4 KiB and more at physical addresses aligned to their
+//    size rounded up to a power of two (the boot loader refuses an image address that is only page aligned; wifi-007..007d
+//    had the sink first, every buffer 4 KiB off its alignment, and the firmware died ~90 ms after taking its host memory).
 //  - MSI: every vector writes data 0x100 + vector into the sink page. No interrupt controller is behind it, so the module
 //    polls (its default: every handler each millisecond); a nonzero word there is only counted and cleared.
 //  - Firmware: amss.bin, m3.bin and board.bin (this phone's bd_j1s.elf, an ELF board file: no caldata, no regdb on QCA6390),
@@ -286,7 +287,7 @@ static int s7_cfg_write(int off, int size, uint32_t v) {
 }
 
 static int s7_msi_target(uint32_t *lo, uint32_t *hi, uint32_t *data) {
-	const uint64_t sink = arena.pa - kSinkBytes;
+	const uint64_t sink = arena.pa + arena.bytes;
 	*lo = (uint32_t)sink; *hi = (uint32_t)(sink >> 32); *data = kMsiData;
 	return 0;
 }
@@ -315,7 +316,7 @@ static bool find_caps(void) {
 
 // ---- status -------------------------------------------------------------------------------------------------------------
 static void s7_sink(void) {
-	volatile uint32_t *sink = (volatile uint32_t *)(arena.va - kSinkBytes);
+	volatile uint32_t *sink = (volatile uint32_t *)(arena.va + arena.bytes);
 	const uint32_t v = *sink;
 	if (!v) return;
 	*sink = 0;
@@ -473,9 +474,10 @@ void cas_wifi_ath11k(vm_offset_t bar, vm_offset_t conf, vm_offset_t dma, uint64_
 	s7_bar = bar; s7_conf = conf; s7_cb = cb; s7_frsyn = frsyn;
 	s7_bhi = rd(bar, 0x28);
 	if (s7_bhi < 0x40 || s7_bhi > 0x3000 || (s7_bhi & 3)) s7_bhi = 0;
-	// The sink is the window's first page; the arena is the rest. The window is zeroed here, once.
+	// The arena starts at the window's (2 MiB aligned) start, so offsets aligned in it are aligned physically; the sink is the
+	// window's last page. The window is zeroed here, once.
 	bzero((void *)dma, dma_bytes);
-	arena.va = (uint8_t *)dma + kSinkBytes; arena.pa = dma_pa + kSinkBytes; arena.bytes = dma_bytes - kSinkBytes;
+	arena.va = (uint8_t *)dma; arena.pa = dma_pa; arena.bytes = dma_bytes - kSinkBytes;
 	arena.b[0] = (struct s7_block){0, arena.bytes, 0}; arena.count = 1;
 	if (!find_caps()) {s7_logf(3, "no PCIe or MSI capability: %x", cas_wifi_s2[134]); s7_step(-31); return;}
 	board.bar = (void *)bar; board.bar_len = 0x100000; board.device_id = (uint16_t)(rd(conf, 0) >> 16);
