@@ -16,7 +16,8 @@
 //  - cas-wifi-ping=<n> (default 4): once en0 has an IPv4 address, n ICMP echo requests to the router the DHCP server named,
 //    one a second, through a kernel ICMP datagram socket; their round trips go to the log. 0: none.
 // Steps (the board's): 37 en0 attached and the registry entries published, 38 en0 has an IPv4 address, 39 the router
-// answered a ping; -37 the interface was not made, -39 no ping answered.
+// answered a ping, 40 a host outside the private ranges accepted a TCP connection (its SYN-ACK came in: with the filter off, the
+// system is online); -37 the interface was not made, -39 no ping answered.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
@@ -186,8 +187,13 @@ void on_link_lost(int reason) {
   post_event(kEvLinkChanged, &ev, sizeof ev);
 }
 // What the address configuration exchanges, as it crosses the interface: DHCP messages (type, transaction, offered address) and ARP, the first
-// ones of each direction, and per-kind counts for the traffic line.
-struct Kinds { uint32_t arp, ip4, dhcp, ip6, other; } gKindsIn, gKindsOut;
+// ones of each direction, and per-kind counts for the traffic line (of IPv4: TCP, TCP to or from port 443, DNS over UDP 53).
+struct Kinds { uint32_t arp, ip4, dhcp, ip6, other, tcp, https, dns; } gKindsIn, gKindsOut;
+bool gOnline;   // a SYN-ACK came in from a public address (step 40, from trafficLog)
+bool is_public(const uint8_t *a) {
+  return !(a[0] == 0 || a[0] == 10 || a[0] == 127 || a[0] >= 224 || (a[0] == 169 && a[1] == 254) || (a[0] == 172 && (a[1] & 0xf0) == 16) ||
+           (a[0] == 192 && a[1] == 168) || (a[0] == 100 && (a[1] & 0xc0) == 64));
+}
 void note_frame(const uint8_t *e, size_t n, bool out) {
   Kinds &k = out ? gKindsOut : gKindsIn; const unsigned type = n >= 14 ? (e[12] << 8 | e[13]) : 0; const char *dir = out ? "out" : "in";
   if (type == 0x0806) {
@@ -197,8 +203,15 @@ void note_frame(const uint8_t *e, size_t n, bool out) {
   if (type == 0x86dd) { k.ip6++; return; }
   if (type != 0x0800 || n < 34) { k.other++; return; }
   k.ip4++; const uint8_t *ip = e + 14; const unsigned ihl = (ip[0] & 15) * 4;
+  if (ip[9] == 6 && n >= 14 + ihl + 14) {
+    const uint8_t *tcp = ip + ihl; const unsigned sp = tcp[0] << 8 | tcp[1], dp = tcp[2] << 8 | tcp[3];
+    k.tcp++; if (sp == 443 || dp == 443) k.https++;
+    if (!out && (tcp[13] & 0x12) == 0x12 && is_public(ip + 12)) __atomic_store_n(&gOnline, true, __ATOMIC_RELEASE);
+    return;
+  }
   if (ip[9] != 17 || n < 14 + ihl + 8) return;
   const uint8_t *udp = ip + ihl; const unsigned sp = udp[0] << 8 | udp[1], dp = udp[2] << 8 | udp[3];
+  if (sp == 53 || dp == 53) k.dns++;
   if (!((sp == 67 || sp == 68) && (dp == 67 || dp == 68))) return;
   k.dhcp++; const uint8_t *b = udp + 8; const size_t bl = n - (b - e); unsigned msg = 0;
   for (size_t o = 240; bl >= 240 && o + 2 <= bl && b[o] != 255; o += b[o] ? 2 + b[o + 1] : 1) if (b[o] == 53 && o + 2 < bl) { msg = b[o + 2]; break; }
@@ -530,8 +543,13 @@ void log_traffic() {
   log(6, "wifi-net: en0 address %s, packets in %llu out %llu; frames to the stack %u, refused %u (last %d)", text, static_cast<unsigned long long>(stats.packets_in),
       static_cast<unsigned long long>(stats.packets_out), gRxFrames, gRxErrors, gRxLastError);
   log(6, "wifi-net: tx %s", tx);
-  log(6, "wifi-net: in arp %u ip4 %u dhcp %u ip6 %u other %u", gKindsIn.arp, gKindsIn.ip4, gKindsIn.dhcp, gKindsIn.ip6, gKindsIn.other);
-  log(6, "wifi-net: out arp %u ip4 %u dhcp %u ip6 %u other %u", gKindsOut.arp, gKindsOut.ip4, gKindsOut.dhcp, gKindsOut.ip6, gKindsOut.other);
+  log(6, "wifi-net: in arp %u ip4 %u (tcp %u https %u dns %u) dhcp %u ip6 %u other %u", gKindsIn.arp, gKindsIn.ip4, gKindsIn.tcp, gKindsIn.https,
+      gKindsIn.dns, gKindsIn.dhcp, gKindsIn.ip6, gKindsIn.other);
+  log(6, "wifi-net: out arp %u ip4 %u (tcp %u https %u dns %u) dhcp %u ip6 %u other %u", gKindsOut.arp, gKindsOut.ip4, gKindsOut.tcp, gKindsOut.https,
+      gKindsOut.dns, gKindsOut.dhcp, gKindsOut.ip6, gKindsOut.other);
+  struct ifnet_stats_param s; memset(&s, 0, sizeof s); ifnet_stat(gIf, &s);
+  log(6, "wifi-net: bytes in %llu out %llu, online %d", static_cast<unsigned long long>(s.bytes_in), static_cast<unsigned long long>(s.bytes_out),
+      __atomic_load_n(&gOnline, __ATOMIC_ACQUIRE));
   log(6, "wifi-net: filter dropped ip6 %u tcp %u udp %u other %u", gDropped.ip6, gDropped.tcp, gDropped.udp, gDropped.other);
   log(6, "wifi-net: rx no buffer %u, chained %u, longest frame %u", gRxNoBuffer, gRxChains, gRxLongest);
 }
@@ -620,7 +638,7 @@ void ping_router() {
 // Every second: IOKit's busy services until it is quiet, en0's address (step 38 on the first, then the pings); while joined,
 // every 10 s the address, the packet counts and the kinds of traffic.
 void trafficLog(void *, wait_result_t) {
-  uint32_t had = 0; bool pinged = false;
+  uint32_t had = 0; bool pinged = false, online = false;
   for (unsigned second = 1;; ++second) {
     IOSleep(1000); if (second % 3 == 0) log_busy();
     nw_wifi_status st; sta(st);
@@ -633,6 +651,7 @@ void trafficLog(void *, wait_result_t) {
     }
     if (st.state != NW_STA_UP) continue;
     if (now && !pinged && gPings && (gRouter[0] | gRouter[1] | gRouter[2] | gRouter[3])) { pinged = true; ping_router(); }
+    if (!online && __atomic_load_n(&gOnline, __ATOMIC_ACQUIRE)) { online = true; log(6, "wifi-net: a public host accepted a TCP connection"); cas_wifi_report_step(40); }
     if (second % 10 == 0) log_traffic();
   }
 }

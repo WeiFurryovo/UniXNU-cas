@@ -50,7 +50,8 @@
 // 4), 33 a scan finished, 34 associated, 35 the keys are in and the port open, 36 a data frame arrived. -30 this build has
 // no module, -31 the module did not start (word 113), -32 the module stopped itself (its BUG path), -33 the scan was refused
 // (the control status is logged), -34 no access point to join or authentication/association failed, -35 the handshake
-// failed or the link went down; 37 to 39 and -37/-39 are WifiNet.cpp's (en0 attached, an IPv4 address, the router answered).
+// failed or the link went down; 37 to 40 and -37/-39 are WifiNet.cpp's (en0 attached, an IPv4 address, the router answered,
+// a public host answered TCP).
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -951,7 +952,7 @@ void cas_wifi_ath11k(vm_offset_t bar, vm_offset_t conf, vm_offset_t dma, uint64_
 			    st.mac[3], st.mac[4], st.mac[5], st.channels);
 			s7_words();
 			s7_step(32);
-			if (net) cas_wifi_net_start(st.mac);   // en0; its steps are 37 to 39
+			if (net) cas_wifi_net_start(st.mac);   // en0; its steps are 37 to 40
 		}
 		if (scan == 1 && registered && !powered && now >= registered + 2000) {
 			powered = now;
