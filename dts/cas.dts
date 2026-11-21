@@ -6,6 +6,13 @@
     model = "Qualcomm Technologies, Inc. xiaomi cas";
     compatible = "qcom,kona-mtp", "qcom,kona", "qcom,mtp";
     chosen { stdout-path = "/display"; };
+    // QCA6390 (WifiAth11k.c owns its PCIe resources). launchd starts the wireless daemon only on a device tree with /arm-io/wlan
+    // (its job's _LimitLoadToDeviceTree); WifiNet.cpp fills local-mac-address at boot, as UniXNU-sheng's WifiProbe does.
+    wlan {
+        compatible = "qcom,qca6390";
+        unixnu,adt-name = "wlan";
+        status = "okay";
+    };
     // The 8 GiB model: ABL reports banks 0x80000000+0x3bb00000, 0xc0000000+3 GiB and
     // 0x180000000+4 GiB. The ADT handoff takes one contiguous range; the gap at
     // 0xbbb00000 is not DRAM and stays no-map below.

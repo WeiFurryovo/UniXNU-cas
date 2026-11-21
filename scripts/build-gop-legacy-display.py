@@ -49,6 +49,7 @@ PROBE_SOURCE = ROOT / 'kits/cas/LegacyDisplayProbe.cpp'
 KEYSTORE_SOURCE = ROOT / 'kits/cas/KeyStoreProbe.cpp'
 CPUFREQ_SOURCE = ROOT / 'kits/cas/CpuFreqProbe.cpp'
 BUTTONS_SOURCE = ROOT / 'kits/cas/ButtonProbe.cpp'
+WIFINET_SOURCE = ROOT / 'kits/cas/WifiNet.cpp'
 
 # 1. The reference candidate: the board's previous kernel, under the name the audit and the bindings read.
 reference = ROOT.parent / 'kernel/kernel.macho'
@@ -300,6 +301,24 @@ run([str(CPUFREQ_SOURCE) if x == str(PROBE_SOURCE) else str(cpufreq_obj) if x ==
 buttons_obj = OUT / 'ButtonProbe.o'
 run([str(BUTTONS_SOURCE) if x == str(PROBE_SOURCE) else str(buttons_obj) if x == str(probe_obj) else x
      for x in command], cwd=record['directory'])
+# en0 for the Wi-Fi module (UniXNU-sheng's WifiNet.cpp; WifiAth11k.c starts it under cas-wifi-net=1), same recipe and the
+# module's interface header, when the module is configured as for build-boot-progress.py (CAS_ATH11K_WIFI or local.toml
+# [cas] ath11k_wifi). Its IOKit classes register the way the display's do, from cas_wifi_net_start.
+import os
+module = os.environ.get('CAS_ATH11K_WIFI')
+if not module:
+    import tomllib
+    local = (ROOT / 'kits/cas').resolve().parent / 'local.toml'
+    module = tomllib.loads(local.read_text()).get('cas', {}).get('ath11k_wifi') if local.is_file() else None
+wifinet_objects = []
+if module:
+    module = Path(os.path.expandvars(module)).expanduser()
+    require((module / 'include/nw_abi.h').is_file(), f'{module} has no include/nw_abi.h')
+    wifinet_obj, wifinet_late = OUT / 'WifiNet.o', OUT / 'WifiNet.late.o'
+    run([str(WIFINET_SOURCE) if x == str(PROBE_SOURCE) else str(wifinet_obj) if x == str(probe_obj) else x
+         for x in command] + ['-I', str(module / 'include')], cwd=record['directory'])
+    stage_late(wifinet_obj, wifinet_late, '__GLOBAL__sub_I_WifiNet.cpp')
+    wifinet_objects = [wifinet_late]
 # The Adreno 650 probe (package/GpuProbe.cpp, cas_gpu_probe, which the display probe calls) is built into the GPU archive
 # by scripts/build-adreno650.py (CONFIG_XNU_NATIVE_ADRENO).
 keystore = ROOT / 'build/apple-key-store-state/NativeKeyStoreEvents.o'
@@ -322,18 +341,19 @@ touch = ROOT / 'build/cas-touch'
 touch_objects = [touch / name for name in ('NativeHidInput.late.o', 'hid-original-bindings.o', 'UmiFtsTouch.o', 'HidInputProbe.o')]
 require(all(o.is_file() for o in touch_objects), 'no touch objects; build-cas-touch.py must run before this script')
 run([AR, 'rcs', archive, late, OUT / 'original-bindings.o', probe_obj, presenter_late, keystore_probe_obj, keystore_late, cpufreq_obj, buttons_obj,
-     *touch_objects])
+     *wifinet_objects, *touch_objects])
 # build-xnu-4k-baseline.sh rehashes these sources (relative to the tree) before linking the archive.
 sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
            ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp', ROOT / 'drivers/GopFramebuffer/NativeGOPWire.h',
            PROBE_SOURCE, KEYSTORE_SOURCE, CPUFREQ_SOURCE, BUTTONS_SOURCE, ROOT / 'kits/cas/ButtonsCore.h', *sorted((ROOT / 'kits/cas/touch').glob('*.[ch]*')), ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
-           OUT / 'OriginalLegacyFramebufferABI.h']
+           OUT / 'OriginalLegacyFramebufferABI.h', *([WIFINET_SOURCE] if wifinet_objects else [])]
 (OUT / 'build-report.json').write_text(json.dumps(dict(
     source_sha256={str(path.relative_to(ROOT)): sha(path) for path in sources},
     original_candidate_sha256=sha(candidate), original_audit_sha256=sha(analysis),
     compiled_object_sha256=sha(obj), late_object_sha256=sha(late), probe_object_sha256=sha(probe_obj),
     presenter_object_sha256=sha(presenter_late), keystore_object_sha256=sha(keystore_late),
-    touch_object_sha256={o.name: sha(o) for o in touch_objects}, archive_sha256=sha(archive),
+    touch_object_sha256={o.name: sha(o) for o in touch_objects},
+    wifinet_object_sha256={o.name: sha(o) for o in wifinet_objects}, archive_sha256=sha(archive),
     bindings={name: hex(value) for name, value in bindings.items()},
     virtual_entries=358, owned_entries=owned, inherited_native_entries=native,
     original_instructions_modified=False, runtime_qualified=False), indent=2) + '\n')

@@ -769,6 +769,10 @@ void native_legacy_display_late_probe(void) {
     extern void native_hid_input_probe(void);
     native_touch_probe();
     native_hid_input_probe();
+    // en0 for the Wi-Fi module (WifiNet.cpp, cas-wifi=7 with cas-wifi-net=1): made in net_init_run, before the first process, so the
+    // network configuration and the wireless daemon find it when they start; the radio joins it much later. Absent without the module.
+    extern void cas_wifi_net_early(void) __attribute__((weak_import));
+    if (cas_wifi_net_early) cas_wifi_net_early();
     displayLateProbe();
     displayStage("DISPLAY late probe stage=%u surface=%d/%u dt=%u start=%u",native_legacy_stage,native_legacy_surface_status,
       native_legacy_surface_found,native_legacy_dt_attached,native_legacy_start_result);

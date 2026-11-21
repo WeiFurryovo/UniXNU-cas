@@ -29,10 +29,15 @@
 // cas-wifi-scan=1: once the module has registered the radio (its stage 4), the radio is switched on (the interface opened)
 // and, 3 s later, one passive scan of every channel asked for through a control session (no SSID: ath11k sets
 // scan_f_passive, so no probe request is sent); the networks found go to the log. Without it nothing is asked of the radio.
-// cas-wifi-join=1 (implies cas-wifi-scan=1): after the scan, join the network built in from local.toml [cas] wifi_join as a
-// WPA2-Personal station (2.4 GHz, CCMP, PSK; WifiWpa.c does the handshake), see s7_join. Frames received once joined are
-// counted (the status line's second frame count) and the first 8 logged by type and destination; nothing is sent but the
-// handshake. The passphrase is not in the build, only its PMK, and no key is logged.
+// After the scan this file serves the module's join, scan and leave requests on its session (see s7_join_request): it is the
+// supplicant, WPA2-Personal only (2.4 GHz, CCMP, PSK; WifiWpa.c does the handshake). cas-wifi-only=1 (the default): while a
+// local.toml network is built in, a join of any other SSID is refused.
+// cas-wifi-join=1 (implies cas-wifi-scan=1): after the scan, ask the module to join the network built in from local.toml
+// [cas] wifi_join (at most 3 times, 20 s apart, until the wireless daemon asks for something itself). The passphrase is not in
+// the build, only its PMK, and no key or passphrase is logged. Without cas-wifi-net, frames received once joined are counted
+// (the status line's second frame count) and the first 8 logged by type and destination.
+// cas-wifi-net=1 (implies cas-wifi-scan=1): once the radio is registered, WifiNet.cpp attaches en0 for the system (configd's
+// DHCP, the wireless daemon's ioctls) and its frames; see there for cas-wifi-net-filter and cas-wifi-ping.
 // Words (cas_wifi_s2, stage 6's range): 112 the module's stage, 113 its last error, 114 scans, 115 networks seen, 116 frames,
 // 117 DMA KiB in use, 118 the most in use, 119 failed DMA allocations, 120 MSI words taken, 121 the bank's FSR, 122 FAR,
 // 123 CBFRSYNRA, 124 the module's stack peak (bytes), 125 its dispatcher depth peak, 126/127 what its dispatcher runs (kind,
@@ -45,7 +50,7 @@
 // 4), 33 a scan finished, 34 associated, 35 the keys are in and the port open, 36 a data frame arrived. -30 this build has
 // no module, -31 the module did not start (word 113), -32 the module stopped itself (its BUG path), -33 the scan was refused
 // (the control status is logged), -34 no access point to join or authentication/association failed, -35 the handshake
-// failed or the link went down.
+// failed or the link went down; 37 to 39 and -37/-39 are WifiNet.cpp's (en0 attached, an IPv4 address, the router answered).
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -138,9 +143,10 @@ static void s7_log(int level, const char *line) {
 	h ^= (uint32_t)level;
 	for (unsigned i = 0; i < 16; ++i) if (recent[i] == h) {++cas_wifi_s2[129]; return;}
 	recent[recent_at++ & 15] = h;
-	const uint32_t seq = cas_wifi_line_seq, slot = seq < kLinesKept ? seq : kLinesKept + (seq - kLinesKept) % (kLines - kLinesKept);
+	// WifiNet.cpp's threads log too: each line takes its own slot.
+	const uint32_t seq = __atomic_fetch_add(&cas_wifi_line_seq, 1, __ATOMIC_RELAXED);
+	const uint32_t slot = seq < kLinesKept ? seq : kLinesKept + (seq - kLinesKept) % (kLines - kLinesKept);
 	snprintf(cas_wifi_lines[slot], kLineBytes, "%u %u %d %s", seq, (uint32_t)(s7_now_ms() - s7_start_ms), level, line);
-	cas_wifi_line_seq = seq + 1;
 	cas_wifi_s2[128] = seq + 1;
 	printf("cas-wifi7: %s\n", line);
 }
@@ -432,16 +438,28 @@ static int s7_call(const struct nw_control_builder *b) {
 	return ctl.status;
 }
 
-// ---- cas-wifi-join: one WPA2-Personal network, joined by this file over the session --------------------------------------
-// Network: local.toml [cas] wifi_join, built in (the PMK, not the passphrase). After the scan: the strongest 2.4 GHz access
-// point with that SSID whose RSN element offers CCMP and PSK (WifiWpa.c), then AUTHENTICATE, ASSOCIATE, the 4-way handshake
-// over RX_EAPOL / TX_EAPOL, SET_KEY (pairwise, group), SET_PORT and SET_OPERSTATE, as wpa_supplicant does over this session.
-// No retry: a failure deauthenticates once and stops. Steps: 34 associated, 35 keys in and the port open, 36 the first data
-// frame from the network arrived; -34 no usable access point or authentication/association failed, -35 the handshake failed
-// or the link went down.
+// ---- joins: WPA2-Personal, by this file over the session --------------------------------------------------------------
+// The module's station interface (nw_wifi_connect / nw_wifi_scan / nw_wifi_disconnect: Settings through WifiNet.cpp, or
+// cas-wifi-join below) turns into JOIN_REQUEST / SCAN_REQUEST / DISCONNECT_REQUEST events on the session, which this file
+// serves as wpa_supplicant would. A join: a passive scan of the channel (cfg80211 forgets networks after 30 s), the
+// strongest 2.4 GHz access point with the SSID (and BSSID, if given) whose RSN element offers CCMP and PSK (WifiWpa.c),
+// AUTHENTICATE, ASSOCIATE, the 4-way handshake over RX_EAPOL / TX_EAPOL, SET_KEY (pairwise, group), SET_PORT and
+// SET_OPERSTATE; the PMK is the request's password through PBKDF2, or its 64 hex digits as they are. A failure
+// deauthenticates once and is reported (REPORT_RESULT), which ends the module's join; no retry here. While a local.toml
+// network is built in and cas-wifi-only is 1 (the default), a join of any other SSID is refused. Scans are always passive.
+// Steps: 34 associated, 35 keys in and the port open, 36 a data frame arrived since; -34 no access point to use or
+// authentication/association failed, -35 the handshake failed or the link went down.
+volatile uint32_t cas_wifi_user_requests;   // WifiNet.cpp: the wireless daemon joined, left or switched the radio
+extern void nw_pbkdf2_sha1(const char *pass, size_t plen, const uint8_t *salt, size_t slen, unsigned iterations, uint8_t *out,
+    size_t olen);
 static struct cas_wpa wpa;
-static uint8_t join_bssid[6];
-static uint32_t join_freq, join_frames, join_logged;
+static uint8_t join_bssid[6], join_ssid[32];
+static uint32_t join_freq, join_ssid_len, join_frames, join_base, join_logged, join_only = 1;
+static bool joined, join_bad_key;
+// A request of the station interface that came while this file waited for something else: the latest one, served from the
+// main loop.
+static uint8_t ui_bytes[kEventBytes], ui_work[kEventBytes];
+static uint32_t ui_length;
 
 static void s7_join_rx(const uint8_t *eth, size_t length) {
 	++join_frames;
@@ -454,13 +472,13 @@ static void s7_join_rx(const uint8_t *eth, size_t length) {
 static void s7_join_done(int result) {s7_logf(6, "module: join result %d", result);}
 static void s7_link_lost(int reason) {s7_logf(4, "module: link lost, reason %d", reason);}
 
-static bool s7_pick(void) {
+static bool s7_pick(const uint8_t *want) {
 	const int count = nw_wifi_bss_count();
 	int best = -1, best_signal = -128;
 	static struct nw_bss_info info;
 	for (int i = 0; i < count; ++i) {
-		if (nw_wifi_bss_get(i, &info) || info.ssid_len != cas_wifi_join_ssid_len || memcmp(info.ssid, cas_wifi_join_ssid, info.ssid_len))
-			continue;
+		if (nw_wifi_bss_get(i, &info) || info.ssid_len != join_ssid_len || memcmp(info.ssid, join_ssid, info.ssid_len)) continue;
+		if (want && memcmp(info.bssid, want, 6)) continue;
 		if (info.freq_mhz < 2400 || info.freq_mhz > 2500) continue;   // 2.4 GHz only for now
 		if (info.signal_dbm > best_signal) {best = i; best_signal = info.signal_dbm;}
 	}
@@ -476,8 +494,13 @@ static bool s7_pick(void) {
 	return true;
 }
 
-// The next queued event of the given operation within ms, or one that ends the attempt (the link went down, a timeout);
-// others are dropped (s7_send logged them). Its view, or false.
+static bool s7_ui_operation(unsigned op) {
+	return op == NW_CONTROL_JOIN_REQUEST || op == NW_CONTROL_DISCONNECT_REQUEST || op == NW_CONTROL_SCAN_REQUEST;
+}
+
+// The next queued event of the given operation within ms, or one that ends what is waited for (the link went down, a
+// timeout, a new join or leave); others are dropped (s7_send logged them). Station interface requests are kept for the main
+// loop (ui_bytes). Its view, or false.
 static uint8_t event_copy[kEventBytes];
 static bool s7_event(unsigned operation, unsigned ms, struct nw_control_view *view) {
 	for (const uint64_t end = s7_now_ms() + ms; s7_now_ms() <= end;) {
@@ -487,9 +510,16 @@ static bool s7_event(unsigned operation, unsigned ms, struct nw_control_view *vi
 			++events_tail;
 			if (cas_nw_control_decode(event_copy, length, view)) continue;
 			const unsigned op = view->header.operation;
+			if (s7_ui_operation(op)) {
+				memmove(ui_bytes, event_copy, length);
+				ui_length = length;
+				if (op == NW_CONTROL_SCAN_REQUEST) continue;
+				return true;
+			}
 			if (op == operation || op == NW_CONTROL_DISCONNECTED || op == NW_CONTROL_AUTH_TIMEOUT || op == NW_CONTROL_ASSOC_TIMEOUT)
 				return true;
 		}
+		if (!ms) break;
 		if (!nw_wifi_step()) IOSleep(1);
 		s7_poll();
 	}
@@ -501,6 +531,14 @@ static void s7_deauth(void) {
 	if (s7_begin(&b, NW_CONTROL_DEAUTHENTICATE) || cas_nw_control_put(&b, NW_CONTROL_ATTR_BSSID, join_bssid, 6) ||
 	    cas_nw_control_put_u32(&b, NW_CONTROL_ATTR_REASON, 3)) return;
 	s7_logf(6, "join: deauthenticate: %d", s7_call(&b));
+}
+
+// Ends the module's join or scan that this file could not do: status (NW_CONTROL_*) for the request of that operation.
+static void s7_report(unsigned operation, int status) {
+	struct nw_control_builder b;
+	if (s7_begin(&b, NW_CONTROL_REPORT_RESULT) || cas_nw_control_put_u32(&b, NW_CONTROL_ATTR_STATUS_CODE, (uint32_t)status) ||
+	    cas_nw_control_put_u32(&b, NW_CONTROL_ATTR_REASON, operation)) return;
+	s7_logf(6, "report %x status %d: %d", operation, status, s7_call(&b));
 }
 
 static int s7_set_key(bool pairwise, uint32_t index, const uint8_t *key, const uint8_t *sequence) {
@@ -543,7 +581,10 @@ static int s7_key_frame(const struct nw_control_view *view) {
 	bzero(snonce, sizeof snonce);
 	switch (r) {
 	case CAS_WPA_IGNORED: return 0;
-	case CAS_WPA_BAD_MIC: s7_logf(3, "join: key frame MIC wrong (wrong passphrase?)"); return wpa.ptk_ready && !wpa.installed ? -1 : 0;
+	case CAS_WPA_BAD_MIC:
+		s7_logf(3, "join: key frame MIC wrong (wrong passphrase?)");
+		if (wpa.ptk_ready && !wpa.installed) {join_bad_key = true; return -1;}
+		return 0;
 	case CAS_WPA_BAD_FRAME: s7_logf(3, "join: key frame refused (RSN element, nonce or GTK)"); return wpa.installed ? 0 : -1;
 	case CAS_WPA_MSG2: s7_logf(6, "join: message 1 -> message 2: %d", s7_eapol(out, out_length, false)); return 0;
 	case CAS_WPA_MSG4_AGAIN: s7_logf(6, "join: message 3 again -> message 4: %d", s7_eapol(out, out_length, false)); return 0;
@@ -568,42 +609,55 @@ static int s7_key_frame(const struct nw_control_view *view) {
 	return ptk || gtk || port ? -1 : 1;
 }
 
-// The whole join; true once the port is open. Called once, after the scan.
-static bool s7_join(void) {
+// A passive scan (the given channels; none: every one), waited for at most ms. Its reply status, or -1.
+static int s7_scan(const uint8_t *frequencies, size_t length, unsigned ms) {
+	struct nw_control_builder b;
+	if (s7_begin(&b, NW_CONTROL_SCAN) || (length && cas_nw_control_put(&b, NW_CONTROL_ATTR_SCAN_FREQUENCIES, frequencies, length)))
+		return NW_CONTROL_INVALID;
+	const int rc = s7_call(&b);
+	struct nw_control_view view;
+	if (!rc && ms && !(s7_event(NW_CONTROL_SCAN_DONE, ms, &view) && view.header.operation == NW_CONTROL_SCAN_DONE)) return -1;
+	return rc;
+}
+
+// One join of join_ssid with wpa.pmk set: the NW_CONTROL status to report (0 once the port is open).
+static int s7_join(const uint8_t *want, uint32_t frequency) {
 	struct nw_wifi_status st;
 	nw_wifi_status_get(&st);
-	events_tail = events_head;                    // the scan's events
-	memcpy(wpa.pmk, cas_wifi_join_pmk, 32);
 	memcpy(wpa.own, st.mac, 6);
-	if (!s7_pick()) {s7_step(-34); return false;}
+	joined = join_bad_key = false;
+	uint8_t channel[4] = {(uint8_t)frequency, (uint8_t)(frequency >> 8), (uint8_t)(frequency >> 16), (uint8_t)(frequency >> 24)};
+	const int scanned = s7_scan(channel, frequency ? 4 : 0, 8000);
+	s7_logf(6, "join: scan of %u MHz: %d, %d networks", frequency, scanned, nw_wifi_bss_count());
+	if (!s7_pick(want)) {s7_step(-34); return NW_CONTROL_NOT_FOUND;}
 	memcpy(wpa.ap, join_bssid, 6);
 	cas_wpa_reset(&wpa);
 	struct nw_control_builder b;
 	struct nw_control_view view;
 	uint32_t code = 1;
 	if (s7_begin(&b, NW_CONTROL_AUTHENTICATE) || cas_nw_control_put(&b, NW_CONTROL_ATTR_BSSID, join_bssid, 6) ||
-	    cas_nw_control_put(&b, NW_CONTROL_ATTR_SSID, cas_wifi_join_ssid, cas_wifi_join_ssid_len) ||
+	    cas_nw_control_put(&b, NW_CONTROL_ATTR_SSID, join_ssid, join_ssid_len) ||
 	    cas_nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, join_freq) || cas_nw_control_put_u32(&b, NW_CONTROL_ATTR_AUTH_TYPE, 0) ||
-	    cas_nw_control_put_u32(&b, NW_CONTROL_ATTR_LOCAL_ONLY, 0)) {s7_step(-34); return false;}
+	    cas_nw_control_put_u32(&b, NW_CONTROL_ATTR_LOCAL_ONLY, 0)) {s7_step(-34); return NW_CONTROL_INVALID;}
 	int rc = s7_call(&b);
 	s7_logf(6, "join: authenticate: %d", rc);
-	if (rc) {s7_step(-34); return false;}
+	if (rc) {s7_step(-34); return rc < 0 ? NW_CONTROL_TIMED_OUT : rc;}
 	size_t length = 0;
 	const uint8_t *frame;
 	if (!s7_event(NW_CONTROL_AUTH_FRAME, 5000, &view) || view.header.operation != NW_CONTROL_AUTH_FRAME ||
 	    !(frame = cas_nw_control_get(&view, NW_CONTROL_ATTR_FRAME, &length)) || length < 30 || (code = frame[28] | frame[29] << 8)) {
 		s7_logf(3, "join: authentication failed (event %x, status %u)", view.header.operation, code);
 		s7_step(-34);
-		return false;
+		return NW_CONTROL_TIMED_OUT;
 	}
 	if (s7_begin(&b, NW_CONTROL_ASSOCIATE) || cas_nw_control_put(&b, NW_CONTROL_ATTR_BSSID, join_bssid, 6) ||
-	    cas_nw_control_put(&b, NW_CONTROL_ATTR_SSID, cas_wifi_join_ssid, cas_wifi_join_ssid_len) ||
+	    cas_nw_control_put(&b, NW_CONTROL_ATTR_SSID, join_ssid, join_ssid_len) ||
 	    cas_nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, join_freq) ||
 	    cas_nw_control_put(&b, NW_CONTROL_ATTR_IE, wpa.ie, wpa.ie_len) ||
 	    cas_nw_control_put_u32(&b, NW_CONTROL_ATTR_PAIRWISE_CIPHER, kWpaCipherCcmp) ||
 	    cas_nw_control_put_u32(&b, NW_CONTROL_ATTR_GROUP_CIPHER, kWpaCipherCcmp) ||
 	    cas_nw_control_put_u32(&b, NW_CONTROL_ATTR_AKM, kWpaAkmPsk) || cas_nw_control_put_u32(&b, NW_CONTROL_ATTR_MFP, 0)) {
-		s7_deauth(); s7_step(-34); return false;
+		s7_deauth(); s7_step(-34); return NW_CONTROL_INVALID;
 	}
 	rc = s7_call(&b);
 	s7_logf(6, "join: associate: %d", rc);
@@ -611,34 +665,125 @@ static bool s7_join(void) {
 	if (rc || !s7_event(NW_CONTROL_ASSOC_RESULT, 5000, &view) || view.header.operation != NW_CONTROL_ASSOC_RESULT ||
 	    cas_nw_control_get_u32(&view, NW_CONTROL_ATTR_STATUS_CODE, &code) || code) {
 		s7_logf(3, "join: association failed (event %x, status %u)", view.header.operation, code);
-		s7_deauth(); s7_step(-34); return false;
+		s7_deauth(); s7_step(-34); return NW_CONTROL_TIMED_OUT;
 	}
 	s7_step(34);
 	for (const uint64_t end = s7_now_ms() + 10000; s7_now_ms() <= end;) {
 		if (!s7_event(NW_CONTROL_RX_EAPOL, (unsigned)(end - s7_now_ms()), &view)) break;
 		if (view.header.operation != NW_CONTROL_RX_EAPOL) {s7_logf(3, "join: event %x during the handshake", view.header.operation); break;}
 		const int r = s7_key_frame(&view);
-		if (r > 0) {s7_step(35); return true;}
+		if (r > 0) {joined = true; s7_step(35); return NW_CONTROL_OK;}
 		if (r < 0) break;
 	}
 	s7_logf(3, "join: handshake did not complete");
 	s7_deauth(); s7_step(-35);
-	return false;
+	return join_bad_key ? NW_CONTROL_AUTH_FAILED : NW_CONTROL_TIMED_OUT;
 }
 
-// Once joined: group rekeys and the link going down, from the main loop.
-static bool s7_joined_events(void) {
+static int hex_digit(uint8_t c) {return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;}
+
+// JOIN_REQUEST: SSID, PASSWORD (8..63 characters, or the PMK as 64 hex digits), optional FREQUENCY and BSSID.
+static void s7_join_request(const struct nw_control_view *view) {
+	size_t ssid_length = 0, password_length = 0, bssid_length = 0;
+	const uint8_t *ssid = cas_nw_control_get(view, NW_CONTROL_ATTR_SSID, &ssid_length);
+	const uint8_t *password = cas_nw_control_get(view, NW_CONTROL_ATTR_PASSWORD, &password_length);
+	const uint8_t *bssid = cas_nw_control_get(view, NW_CONTROL_ATTR_BSSID, &bssid_length);
+	uint32_t frequency = 0;
+	cas_nw_control_get_u32(view, NW_CONTROL_ATTR_FREQUENCY, &frequency);
+	s7_logf(6, "join request: ssid %zu bytes, key %zu bytes, %u MHz, bssid %s", ssid_length, password_length, frequency,
+	    bssid_length == 6 ? "given" : "none");
+	if (!ssid || !ssid_length || ssid_length > 32) {s7_report(NW_CONTROL_JOIN_REQUEST, NW_CONTROL_INVALID); return;}
+	if (join_only && cas_wifi_join_ssid_len &&
+	    (ssid_length != cas_wifi_join_ssid_len || memcmp(ssid, cas_wifi_join_ssid, ssid_length))) {
+		s7_logf(4, "join request refused: not the network this build may join (cas-wifi-only)");
+		s7_report(NW_CONTROL_JOIN_REQUEST, NW_CONTROL_UNSUPPORTED);
+		return;
+	}
+	if (!password || password_length < 8 || password_length > 64) {
+		s7_logf(4, "join request refused: only WPA2-Personal is handled");
+		s7_report(NW_CONTROL_JOIN_REQUEST, NW_CONTROL_UNSUPPORTED);
+		return;
+	}
+	memcpy(join_ssid, ssid, ssid_length);
+	join_ssid_len = (uint32_t)ssid_length;
+	bool raw = password_length == 64;
+	for (unsigned i = 0; raw && i < 64; ++i) raw = hex_digit(password[i]) >= 0;
+	if (raw) {
+		for (unsigned i = 0; i < 32; ++i) wpa.pmk[i] = (uint8_t)(hex_digit(password[2 * i]) << 4 | hex_digit(password[2 * i + 1]));
+	} else {
+		char pass[64];
+		memcpy(pass, password, password_length);
+		nw_pbkdf2_sha1(pass, password_length, join_ssid, join_ssid_len, 4096, wpa.pmk, 32);
+		bzero(pass, sizeof pass);
+	}
+	bzero((void *)password, password_length);   // ui_work
+	uint8_t want[6];
+	if (bssid_length == 6) memcpy(want, bssid, 6);
+	const int status = s7_join(bssid_length == 6 ? want : 0, frequency);
+	if (status) s7_report(NW_CONTROL_JOIN_REQUEST, status);
+	else join_base = nw_wifi_stats.frames;
+}
+
+// The station interface's request kept in ui_bytes, if any.
+static void s7_serve_ui(void) {
+	if (!ui_length) return;
+	const uint32_t length = ui_length;
+	memmove(ui_work, ui_bytes, length);
+	ui_length = 0;
 	struct nw_control_view view;
-	while (s7_event(NW_CONTROL_RX_EAPOL, 0, &view)) {
-		if (view.header.operation == NW_CONTROL_RX_EAPOL) {s7_key_frame(&view); continue;}
+	if (cas_nw_control_decode(ui_work, length, &view)) return;
+	switch (view.header.operation) {
+	case NW_CONTROL_JOIN_REQUEST: s7_join_request(&view); break;
+	case NW_CONTROL_DISCONNECT_REQUEST:
+		// The module closed and reopened the interface for it (the link is gone with that): nothing to send.
+		s7_logf(6, "leave request (joined %d)", joined);
+		if (joined) s7_step(-35);
+		joined = false;
+		break;
+	case NW_CONTROL_SCAN_REQUEST: {
+		size_t n = 0;
+		const uint8_t *frequencies = cas_nw_control_get(&view, NW_CONTROL_ATTR_SCAN_FREQUENCIES, &n);
+		uint8_t copy[128];
+		if (n > sizeof copy) n = 0;
+		if (n) memcpy(copy, frequencies, n);
+		const int rc = s7_scan(copy, n, 0);   // passive, whatever SSID it named; SCAN_DONE goes to the module by itself
+		static unsigned said;
+		if (said++ < 16) s7_logf(6, "scan request (%zu channels): %d", n / 4, rc);
+		if (rc) s7_report(NW_CONTROL_SCAN_REQUEST, rc < 0 ? NW_CONTROL_TIMED_OUT : rc);
+		break;
+	}
+	}
+	bzero(ui_work, length);
+}
+
+// From the main loop: the station interface's requests, and once joined, group rekeys and the link going down.
+static void s7_serve(void) {
+	struct nw_control_view view;
+	for (;;) {
+		const bool got = s7_event(NW_CONTROL_RX_EAPOL, 0, &view);
+		if (ui_length) {s7_serve_ui(); continue;}
+		if (!got) return;
+		if (view.header.operation == NW_CONTROL_RX_EAPOL) {if (joined) s7_key_frame(&view); continue;}
+		if (!joined) continue;
 		uint32_t reason = 0;
 		cas_nw_control_get_u32(&view, NW_CONTROL_ATTR_REASON, &reason);
 		s7_logf(4, "join: link down (event %x reason %u)", view.header.operation, reason);
+		joined = false;
 		s7_step(-35);
-		return false;
 	}
-	return true;
 }
+
+// For WifiNet.cpp.
+void cas_wifi_logf(int level, const char *format, ...) {
+	char line[160];
+	va_list ap;
+	va_start(ap, format);
+	vsnprintf(line, sizeof line, format, ap);
+	va_end(ap);
+	s7_log(level, line);
+}
+void cas_wifi_report_step(int step) {s7_step(step);}
+extern void cas_wifi_net_start(const uint8_t mac[6]) __attribute__((weak_import));
 
 // ---- the firmware's crash dump --------------------------------------------------------------------------------------------
 static bool s7_in_window(uint64_t pa, uint64_t n) {return pa >= arena.pa && n <= arena.bytes && pa - arena.pa <= arena.bytes - n;}
@@ -772,13 +917,16 @@ void cas_wifi_ath11k(vm_offset_t bar, vm_offset_t conf, vm_offset_t dma, uint64_
 	arena.started = true;
 	s7_step(31);
 
-	unsigned scan = 0, dma_max = 0, join = 0;
+	unsigned scan = 0, dma_max = 0, join = 0, net = 0;
 	PE_parse_boot_argn("cas-wifi-scan", &scan, sizeof(scan));
 	PE_parse_boot_argn("cas-wifi-join", &join, sizeof(join));
+	PE_parse_boot_argn("cas-wifi-net", &net, sizeof(net));
+	PE_parse_boot_argn("cas-wifi-only", &join_only, sizeof(join_only));
 	if (join && !cas_wifi_join_ssid_len) {s7_logf(4, "cas-wifi-join: this build has no network (local.toml [cas] wifi_join)"); join = 0;}
-	if (join) scan = 1;
+	if (net && !cas_wifi_net_start) {s7_logf(4, "cas-wifi-net: this kernel has no WifiNet.cpp"); net = 0;}
+	if (join || net) scan = 1;
 	static const struct nw_wifi_events wifi_events = {.connect_done = s7_join_done, .link_lost = s7_link_lost, .rx = s7_join_rx};
-	nw_wifi_set_events(&wifi_events);
+	nw_wifi_set_events(&wifi_events);   // WifiNet.cpp puts its own in
 	if (PE_parse_boot_argn("cas-wifi-dma-max", &dma_max, sizeof(dma_max)) && dma_max && dma_max < (1u << 20))
 		arena.cap = dma_max << 10;
 	bool dumped = false;
@@ -787,8 +935,9 @@ void cas_wifi_ath11k(vm_offset_t bar, vm_offset_t conf, vm_offset_t dma, uint64_
 	enum {kIdle, kInfo, kScan, kWaiting, kFailed} phase = kIdle;
 	uint64_t registered = 0, powered = 0, next_report = 0;
 	uint32_t scans_before = 0, waiting_for = 0;
-	unsigned retries = 0;
-	bool listed = false, joined = false, first_frame = false;
+	unsigned retries = 0, join_attempts = 0;
+	uint64_t next_join = 0;
+	bool listed = false, first_frame = false;
 	for (;;) {
 		const int busy = nw_wifi_step();
 		s7_poll();
@@ -802,6 +951,7 @@ void cas_wifi_ath11k(vm_offset_t bar, vm_offset_t conf, vm_offset_t dma, uint64_
 			    st.mac[3], st.mac[4], st.mac[5], st.channels);
 			s7_words();
 			s7_step(32);
+			if (net) cas_wifi_net_start(st.mac);   // en0; its steps are 37 to 39
 		}
 		if (scan == 1 && registered && !powered && now >= registered + 2000) {
 			powered = now;
@@ -836,12 +986,26 @@ void cas_wifi_ath11k(vm_offset_t bar, vm_offset_t conf, vm_offset_t dma, uint64_
 			s7_words();
 			s7_list_networks();
 			s7_step(33);
-			joined = join && s7_join();
+			if (join) next_join = now;
 		}
-		if (joined) {
-			joined = s7_joined_events();
-			if (join_frames && !first_frame) {first_frame = true; s7_step(36);}
+		if (phase == kWaiting) s7_serve();
+		// cas-wifi-join: the built-in network through the module's join, as Settings would ask for it; at most 3 tries, 20 s
+		// apart, and none once the wireless daemon asked for anything itself.
+		if (next_join && now >= next_join && !joined && join_attempts < 3 && !cas_wifi_user_requests) {
+			struct nw_wifi_status st;
+			nw_wifi_status_get(&st);
+			if (st.state < NW_STA_AUTH) {
+				char pmk[65];
+				static const char digits[] = "0123456789abcdef";
+				for (unsigned i = 0; i < 32; ++i) {pmk[2 * i] = digits[cas_wifi_join_pmk[i] >> 4]; pmk[2 * i + 1] = digits[cas_wifi_join_pmk[i] & 15];}
+				pmk[64] = 0;
+				const int rc = nw_wifi_connect(cas_wifi_join_ssid, cas_wifi_join_ssid_len, 0, pmk, 64);
+				bzero(pmk, sizeof pmk);
+				s7_logf(6, "cas-wifi-join: attempt %u: %d", ++join_attempts, rc);
+			}
+			next_join = now + 20000;
 		}
+		if (joined && !first_frame && nw_wifi_stats.frames != join_base) {first_frame = true; s7_step(36);}
 		if (now >= next_report) {
 			next_report = now + 30000;
 			s7_logf(6, "status: stage %u err %d frames %u/%u dma %u/%u KiB fails %u msi %u/%x fsr %x stack %u depth %u",
