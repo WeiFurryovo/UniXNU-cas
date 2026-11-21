@@ -25,6 +25,7 @@
 // QCA6390's ~4 MiB contiguous request: ath11k then answers the firmware's memory request empty and the firmware asks again in
 // small chunks. 0 (the default) refuses nothing. Either way the module logs QMI and boot (debug mask 0x60) after the start,
 // and every DMA buffer of 256 KiB or more is logged.
+// cas-wifi-mac=0x<12 hex digits>: the station address (default 02:ca:5a:00:00:01, locally administered); see the board setup.
 // cas-wifi-scan=1: once the module has registered the radio (its stage 4), the radio is switched on (the interface opened)
 // and, 3 s later, one passive scan of every channel asked for through a control session (no SSID: ath11k sets
 // scan_f_passive, so no probe request is sent); the networks found go to the log. Without it nothing is asked of the radio.
@@ -484,6 +485,14 @@ void cas_wifi_ath11k(vm_offset_t bar, vm_offset_t conf, vm_offset_t dma, uint64_
 	board.msi_cap = (uint16_t)s7_msi_cap; board.irq_base = 1000;
 	board.cfg_read = s7_cfg_read; board.cfg_write = s7_cfg_write; board.msi_target = s7_msi_target;
 	board.map_phys = s7_map_phys;
+	// The station address: this phone keeps its own in NV storage (the cnss node's use-nv-mac), not in the chip's OTP, so the
+	// firmware reports zero and ath11k would register 00:00:00:00:00:00, which the interface refuses (-EADDRNOTAVAIL).
+	// cas-wifi-mac=0x<12 hex digits> sets one; the default is a fixed locally administered address. The multicast bit is cleared.
+	uint64_t mac = 0x02ca5a000001ull;
+	PE_parse_boot_argn("cas-wifi-mac", &mac, sizeof(mac));
+	if (!(mac & 0xffffffffffffull)) mac = 0x02ca5a000001ull;
+	for (int i = 0; i < 6; i++) board.mac[i] = (uint8_t)(mac >> (40 - 8 * i));
+	board.mac[0] &= 0xfe;
 	s7_logf(6, "board: endpoint %x, pcie cap %x, msi cap %x, bhi %x, window %llx +%u MiB, firmware %u/%u/%u bytes",
 	    rd(conf, 0), s7_pcie_cap, s7_msi_cap, s7_bhi, (unsigned long long)dma_pa, dma_bytes >> 20, cas_qca6390_fw_size,
 	    cas_qca6390_m3_size, cas_qca6390_bdf_size);
