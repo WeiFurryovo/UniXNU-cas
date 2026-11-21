@@ -17,6 +17,13 @@
 //    counted (word 129).
 //  - Control: cfg80211 here (nl80211_init) binds the module's control endpoint, which needs a transport first, so this file
 //    installs one before nw_wifi_start. Its sessions are what wpa_supplicant would hold; this file holds one only to scan.
+//  - Crash: MHI programs the RDDM vector table (BHIe RXVEC) at power-up, so when the firmware crashes it writes its dump into
+//    the window by itself. Once the BHI EXECENV reads RDDM and RXVECSTATUS completes, the BHI error registers, the vector
+//    table and the dump's strings that read like a crash report (no '%': formats are not reports) go to the log, once.
+// cas-wifi-dma-max=<KiB>: once the module has started, refuse DMA buffers larger than this, as a laptop's allocator refuses
+// QCA6390's ~4 MiB contiguous request: ath11k then answers the firmware's memory request empty and the firmware asks again in
+// small chunks. 0 (the default) refuses nothing. Either way the module logs QMI and boot (debug mask 0x60) after the start,
+// and every DMA buffer of 256 KiB or more is logged.
 // cas-wifi-scan=1: once the module has registered the radio (its stage 4), the radio is switched on (the interface opened)
 // and, 3 s later, one passive scan of every channel asked for through a control session (no SSID: ath11k sets
 // scan_f_passive, so no probe request is sent); the networks found go to the log. Without it nothing is asked of the radio.
@@ -77,6 +84,7 @@ void cas_wifi_ath11k(vm_offset_t bar, vm_offset_t conf, vm_offset_t dma, uint64_
 // The module's own counters, under the names scripts/build-ath11k-wifi.py gives them.
 extern unsigned long cas_nw_stack_peak __asm__("_nwk_lx_stack_peak");
 extern unsigned long cas_nw_depth_peak __asm__("_nwk_lx_depth_peak");
+extern unsigned int cas_ath11k_debug_mask __asm__("_nwk_ath11k_debug_mask");
 extern int cas_nw_control_begin(struct nw_control_builder *builder, void *buffer, size_t capacity, unsigned kind,
     unsigned operation, uint32_t sequence, uint64_t session, uint64_t generation, int status) __asm__("_nwk_nw_control_begin");
 extern int cas_nw_control_decode(const void *bytes, size_t length, struct nw_control_view *view)
@@ -142,12 +150,17 @@ static void s7_step(int step) {
 enum {kSinkBytes = 4096, kMsiData = 0x100, kMaxBlocks = 16384};
 struct s7_block {uint32_t off, size, used;};
 static struct {
-	uint8_t *va; uint64_t pa; uint32_t bytes, in_use, peak, fails, count;
+	uint8_t *va; uint64_t pa; uint32_t bytes, in_use, peak, fails, count, cap, refused;
+	bool started;
 	struct s7_block b[kMaxBlocks];
 } arena;
 
 static void *s7_dma_alloc(size_t n, uint64_t *bus) {
 	if (n == 0 || n > arena.bytes) {++arena.fails; return NULL;}
+	if (arena.started && arena.cap && n > arena.cap) {
+		if (arena.refused++ < 16) s7_logf(5, "dma %u KiB refused (cas-wifi-dma-max %u KiB)", (uint32_t)(n >> 10), arena.cap >> 10);
+		return NULL;
+	}
 	n = (n + 63) & ~(size_t)63;
 	if (n >= 4096) n = (n + 4095) & ~(size_t)4095;
 	uint32_t align = 64;
@@ -170,6 +183,7 @@ static void *s7_dma_alloc(size_t n, uint64_t *bus) {
 		uint8_t *p = arena.va + start;
 		bzero(p, n);
 		if (bus) *bus = arena.pa + start;
+		if (arena.started && n >= 256u << 10) s7_logf(6, "dma %u KiB at %llx", (uint32_t)(n >> 10), (unsigned long long)(arena.pa + start));
 		arena.in_use += (uint32_t)n;
 		if (arena.in_use > arena.peak) arena.peak = arena.in_use;
 		return p;
@@ -364,6 +378,74 @@ static int s7_request(unsigned operation) {
 	return nw_wifi_control_receive(ctl.session, b.length, s7_reader, bytes);
 }
 
+// ---- the firmware's crash dump --------------------------------------------------------------------------------------------
+static bool s7_in_window(uint64_t pa, uint64_t n) {return pa >= arena.pa && n <= arena.bytes && pa - arena.pa <= arena.bytes - n;}
+
+static bool s7_has(const uint8_t *p, unsigned n, const char *word) {
+	for (unsigned i = 0; i < n; ++i) {
+		unsigned k = 0;
+		while (word[k] && i + k < n && p[i + k] == (uint8_t)word[k]) ++k;
+		if (!word[k]) return true;
+	}
+	return false;
+}
+
+static bool s7_report_like(const uint8_t *p, unsigned n) {
+	static const char *const words[] = {"ssert", "rror", "RROR", "xcept", "XCEPT", "atal", "ATAL", "rash", "ault", "bort",
+	    "anic", "ERR", "PC=", "pc=", "LR=", ".c:", ".cpp"};
+	if (s7_has(p, n, "%")) return false;
+	for (unsigned i = 0; i < sizeof words / sizeof *words; ++i) if (s7_has(p, n, words[i])) return true;
+	return false;
+}
+
+static void s7_rddm(void) {
+	const uint32_t bhie = rd(s7_bar, 0x2c);
+	if (!s7_bhi || bhie < 0x40 || bhie > 0x3000 || (bhie & 3)) {s7_logf(3, "rddm: bhie offset %x", bhie); return;}
+	uint32_t status = 0;
+	for (unsigned i = 0; i < 100; ++i) {
+		status = rd(s7_bar, bhie + 0x78);
+		if ((status >> 30) >= 2) break;
+		IOSleep(50);
+	}
+	const uint64_t table = (uint64_t)rd(s7_bar, bhie + 0x64) << 32 | rd(s7_bar, bhie + 0x60);
+	const uint32_t size = rd(s7_bar, bhie + 0x68);
+	s7_logf(3, "rddm: rxvec status %x table %llx +%x, bhi errcode %x errdbg %x %x %x", status, (unsigned long long)table,
+	    size, rd(s7_bar, s7_bhi + 0x30), rd(s7_bar, s7_bhi + 0x34), rd(s7_bar, s7_bhi + 0x38), rd(s7_bar, s7_bhi + 0x3c));
+	if (!size || size % 16 || size > 4096 || !s7_in_window(table, size)) return;
+	const volatile uint64_t *vec = (const volatile uint64_t *)(arena.va + (table - arena.pa));
+	unsigned logged = 0, first = 0;
+	uint32_t strings = 0;
+	for (unsigned e = 0; e < size / 16; ++e) {
+		const uint64_t pa = vec[2 * e], n = vec[2 * e + 1];
+		if (e < 16) s7_logf(6, "rddm seg %u: %llx +%llx", e, (unsigned long long)pa, (unsigned long long)n);
+		if (pa == table || !s7_in_window(pa, n)) continue;
+		const uint8_t *p = arena.va + (pa - arena.pa);
+		if (e == 0) s7_logf(6, "rddm seg 0: %08x %08x %08x %08x %08x %08x %08x %08x", ((const uint32_t *)p)[0],
+		    ((const uint32_t *)p)[1], ((const uint32_t *)p)[2], ((const uint32_t *)p)[3], ((const uint32_t *)p)[4],
+		    ((const uint32_t *)p)[5], ((const uint32_t *)p)[6], ((const uint32_t *)p)[7]);
+		uint32_t run = 0;
+		for (uint64_t k = 0; k <= n; ++k) {
+			const uint8_t c = k < n ? p[k] : 0;
+			if (c >= 0x20 && c < 0x7f) {++run; continue;}
+			if (run >= 8) {
+				++strings;
+				const uint8_t *at = p + k - run;
+				const bool show = (e == 0 && first < 8) || (logged < 90 && s7_report_like(at, run));
+				if (show) {
+					char text[100];
+					const unsigned m = run < sizeof text - 1 ? run : sizeof text - 1;
+					for (unsigned i = 0; i < m; ++i) text[i] = (char)at[i];
+					text[m] = 0;
+					s7_logf(3, "rddm %u+%llx: %s", e, (unsigned long long)(k - run), text);
+					if (e == 0 && first < 8) ++first; else ++logged;
+				}
+			}
+			run = 0;
+		}
+	}
+	s7_logf(6, "rddm: %u strings, %u shown", strings, logged + first);
+}
+
 static void s7_list_networks(void) {
 	const int count = nw_wifi_bss_count();
 	s7_logf(6, "scan: %d networks", count);
@@ -415,10 +497,15 @@ void cas_wifi_ath11k(vm_offset_t bar, vm_offset_t conf, vm_offset_t dma, uint64_
 	const int r = nw_wifi_start(&plat, &board);
 	s7_words();
 	if (r) {s7_logf(3, "nw_wifi_start: %d", r); s7_step(-31); for (;;) {IOSleep(1000); s7_poll();}}
+	cas_ath11k_debug_mask = 0x60;                                              // ATH11K_DBG_BOOT | ATH11K_DBG_QMI
+	arena.started = true;
 	s7_step(31);
 
-	unsigned scan = 0;
+	unsigned scan = 0, dma_max = 0;
 	PE_parse_boot_argn("cas-wifi-scan", &scan, sizeof(scan));
+	if (PE_parse_boot_argn("cas-wifi-dma-max", &dma_max, sizeof(dma_max)) && dma_max && dma_max < (1u << 20))
+		arena.cap = dma_max << 10;
+	bool dumped = false;
 	// The scan: attach, INFO (which activates the session and returns its generation), then SCAN with that generation. A
 	// stale reply is retried with the generation it carries, at most 3 times.
 	enum {kIdle, kInfo, kScan, kWaiting, kFailed} phase = kIdle;
@@ -430,6 +517,7 @@ void cas_wifi_ath11k(vm_offset_t bar, vm_offset_t conf, vm_offset_t dma, uint64_
 		const int busy = nw_wifi_step();
 		s7_poll();
 		const uint64_t now = s7_now_ms();
+		if (!dumped && s7_bhi && rd(s7_bar, s7_bhi + 0x28) == 3) {dumped = true; s7_logf(3, "firmware in RDDM"); s7_rddm();}
 		if (!registered && nw_wifi_stats.stage >= 4) {
 			registered = now;
 			struct nw_wifi_status st;
