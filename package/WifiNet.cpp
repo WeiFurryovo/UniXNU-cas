@@ -15,6 +15,7 @@
 //    sends (once it has an address, every service goes online) is dropped and counted. 0 lets everything out.
 //  - cas-wifi-ping=<n> (default 4): once en0 has an IPv4 address, n ICMP echo requests to the router the DHCP server named,
 //    one a second, through a kernel ICMP datagram socket; their round trips go to the log. 0: none.
+//  - cas-wifi-net-names=1 (default 0): the first DNS names looked up and TLS server names opened go to the log.
 // Steps (the board's): 37 en0 attached and the registry entries published, 38 en0 has an IPv4 address, 39 the router
 // answered a ping, 40 a host outside the private ranges accepted a TCP connection (its SYN-ACK came in: with the filter off, the
 // system is online); -37 the interface was not made, -39 no ping answered.
@@ -114,7 +115,7 @@ bool gPower = true;
 bool gKeyed;   // the last join used a passphrase
 uint32_t gRxFrames, gRxErrors; int gRxLastError;
 uint32_t gRxNoBuffer, gRxChains, gRxLongest;   // frames dropped for want of a buffer, frames that took a chain, the longest frame
-uint32_t gFilter = 1, gPings = 4;                // cas-wifi-net-filter, cas-wifi-ping
+uint32_t gFilter = 1, gPings = 4, gNames;        // cas-wifi-net-filter, cas-wifi-ping, cas-wifi-net-names
 struct { uint32_t ip6, tcp, udp, other, shown; } gDropped;   // what the filter kept in
 uint8_t gRouter[4];                              // the router of the last DHCP acknowledgement
 int gAssocResult = kAssocOk;
@@ -194,6 +195,49 @@ bool is_public(const uint8_t *a) {
   return !(a[0] == 0 || a[0] == 10 || a[0] == 127 || a[0] >= 224 || (a[0] == 169 && a[1] == 254) || (a[0] == 172 && (a[1] & 0xf0) == 16) ||
            (a[0] == 192 && a[1] == 168) || (a[0] == 100 && (a[1] & 0xc0) == 64));
 }
+// Which names the system looks up and which servers it opens TLS to, the first of each: a query or answer's name (labels of the question,
+// no compression there), and the server name of an outgoing TLS ClientHello (RFC 8446 4.1.2, extension 0). Bounded by n throughout.
+// Only with cas-wifi-net-names=1: the names say what the user visits.
+bool dns_name(const uint8_t *m, size_t n, size_t at, char *out, size_t cap) {
+  size_t o = 0;
+  for (unsigned labels = 0; at < n && labels < 64; ++labels) {
+    const unsigned l = m[at++];
+    if (!l) { if (!o) out[o++] = '.'; out[o] = 0; return true; }
+    if ((l & 0xc0) || at + l > n || o + l + 2 > cap) return false;
+    if (o) out[o++] = '.';
+    for (unsigned i = 0; i < l; ++i) { const uint8_t c = m[at + i]; out[o++] = c > 32 && c < 127 ? static_cast<char>(c) : '?'; }
+    at += l;
+  }
+  return false;
+}
+void note_dns(const uint8_t *m, size_t n, bool out) {
+  static unsigned shown[2]; char name[100];
+  if (n < 17 || shown[out] >= 48 || !dns_name(m, n, 12, name, sizeof name)) return;
+  shown[out]++;
+  log(6, "wifi-net: dns %s id %02x%02x %s rcode %u answers %u", out ? "query" : "answer", m[0], m[1], name, m[3] & 15u, m[6] << 8 | m[7]);
+}
+void note_sni(const uint8_t *r, size_t n) {
+  static unsigned shown; if (shown >= 48) return;
+  // record header (5), handshake header (4), version (2), random (32), then session id, cipher suites, compression, extensions
+  if (n < 44 || r[0] != 0x16 || r[5] != 1) return;
+  size_t at = 43;
+  if (at + 1 > n) return; at += 1 + r[at];
+  if (at + 2 > n) return; at += 2 + (r[at] << 8 | r[at + 1]);
+  if (at + 1 > n) return; at += 1 + r[at];
+  if (at + 2 > n) return; const size_t end = at + 2 + (r[at] << 8 | r[at + 1]); at += 2;
+  while (at + 4 <= n && at + 4 <= end) {
+    const unsigned type = r[at] << 8 | r[at + 1], len = r[at + 2] << 8 | r[at + 3]; at += 4;
+    if (at + len > n) return;
+    if (type == 0 && len >= 5 && r[at + 2] == 0) {
+      const unsigned l = r[at + 3] << 8 | r[at + 4];
+      if (5 + l > len) return;
+      char name[100]; size_t o = 0;
+      for (unsigned i = 0; i < l && o + 1 < sizeof name; ++i) { const uint8_t c = r[at + 5 + i]; name[o++] = c > 32 && c < 127 ? static_cast<char>(c) : '?'; }
+      name[o] = 0; shown++; log(6, "wifi-net: tls to %s", name); return;
+    }
+    at += len;
+  }
+}
 void note_frame(const uint8_t *e, size_t n, bool out) {
   Kinds &k = out ? gKindsOut : gKindsIn; const unsigned type = n >= 14 ? (e[12] << 8 | e[13]) : 0; const char *dir = out ? "out" : "in";
   if (type == 0x0806) {
@@ -206,12 +250,14 @@ void note_frame(const uint8_t *e, size_t n, bool out) {
   if (ip[9] == 6 && n >= 14 + ihl + 14) {
     const uint8_t *tcp = ip + ihl; const unsigned sp = tcp[0] << 8 | tcp[1], dp = tcp[2] << 8 | tcp[3];
     k.tcp++; if (sp == 443 || dp == 443) k.https++;
+    const size_t data = 14 + ihl + (tcp[12] >> 4) * 4u;
+    if (gNames && out && dp == 443 && n > data) note_sni(e + data, n - data);
     if (!out && (tcp[13] & 0x12) == 0x12 && is_public(ip + 12)) __atomic_store_n(&gOnline, true, __ATOMIC_RELEASE);
     return;
   }
   if (ip[9] != 17 || n < 14 + ihl + 8) return;
   const uint8_t *udp = ip + ihl; const unsigned sp = udp[0] << 8 | udp[1], dp = udp[2] << 8 | udp[3];
-  if (sp == 53 || dp == 53) k.dns++;
+  if (sp == 53 || dp == 53) { k.dns++; if (gNames) note_dns(udp + 8, n - (14 + ihl + 8), out); }
   if (!((sp == 67 || sp == 68) && (dp == 67 || dp == 68))) return;
   k.dhcp++; const uint8_t *b = udp + 8; const size_t bl = n - (b - e); unsigned msg = 0;
   for (size_t o = 240; bl >= 240 && o + 2 <= bl && b[o] != 255; o += b[o] ? 2 + b[o + 1] : 1) if (b[o] == 53 && o + 2 < bl) { msg = b[o + 2]; break; }
@@ -530,6 +576,12 @@ void publish_registry(const char *ifname) {
   controller->release();
 }
 
+// NECP's blanket drops (bsd/net/necp.c: a level set through net.necp.drop_all_level and the like lets only sessions of a
+// better priority, and entitled processes, through) and TCP's own counts (tcpstat: connections initiated, established): an
+// address and a working link but no connection tried tells a path the system refuses from frames that go missing.
+extern "C" { extern uint32_t necp_drop_all_level, necp_drop_all_order, necp_drop_unentitled_order, necp_drop_management_order,
+  necp_session_count; extern uint32_t tcpstat[3]; }
+
 // en0's IPv4 addresses and packet counts, for the log.
 void log_traffic() {
   if (!gIf) return;
@@ -552,6 +604,8 @@ void log_traffic() {
       __atomic_load_n(&gOnline, __ATOMIC_ACQUIRE));
   log(6, "wifi-net: filter dropped ip6 %u tcp %u udp %u other %u", gDropped.ip6, gDropped.tcp, gDropped.udp, gDropped.other);
   log(6, "wifi-net: rx no buffer %u, chained %u, longest frame %u", gRxNoBuffer, gRxChains, gRxLongest);
+  log(6, "wifi-net: necp drop-all level %u order %u, unentitled order %u, management order %u, sessions %u; tcp connects tried %u, made %u",
+      necp_drop_all_level, necp_drop_all_order, necp_drop_unentitled_order, necp_drop_management_order, necp_session_count, tcpstat[0], tcpstat[2]);
 }
 
 // IOKit's busy services: the network configuration waits for IOKit to be quiet before it names interfaces, and the wireless daemon waits
@@ -676,6 +730,7 @@ void net_early() {
     wlan->release();
   } else log(4, "wifi-net: no /arm-io/wlan in the device tree: launchd will not start the wireless daemon");
   PE_parse_boot_argn("cas-wifi-net-filter", &gFilter, sizeof gFilter);
+  PE_parse_boot_argn("cas-wifi-net-names", &gNames, sizeof gNames);
   PE_parse_boot_argn("cas-wifi-ping", &gPings, sizeof gPings);
   if (gPings > 20) gPings = 20;
   void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
