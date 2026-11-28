@@ -77,7 +77,9 @@ extern char cas_wifi_short[3][48];
 extern volatile int32_t cas_wifi_step;
 extern volatile uint32_t cas_wifi_s2[176];
 
-enum {kLines = 256, kLineBytes = 128, kLinesKept = 64};
+// The first 64 lines stay; lines logged at level 8 (Safari's paths and exits, cas-necp-log=2) take the next 96 while they
+// last, so a long run does not rotate them out; the rest rotate through the last 96.
+enum {kLines = 256, kLineBytes = 128, kLinesKept = 64, kLinesSticky = 96};
 char cas_wifi_lines[kLines][kLineBytes];
 volatile uint32_t cas_wifi_line_seq;
 
@@ -146,7 +148,12 @@ static void s7_log(int level, const char *line) {
 	recent[recent_at++ & 15] = h;
 	// WifiNet.cpp's threads log too: each line takes its own slot.
 	const uint32_t seq = __atomic_fetch_add(&cas_wifi_line_seq, 1, __ATOMIC_RELAXED);
-	const uint32_t slot = seq < kLinesKept ? seq : kLinesKept + (seq - kLinesKept) % (kLines - kLinesKept);
+	static uint32_t sticky;
+	uint32_t slot = seq < kLinesKept ? seq : kLinesKept + kLinesSticky + (seq - kLinesKept) % (kLines - kLinesKept - kLinesSticky);
+	if (seq >= kLinesKept && level == 8) {
+		const uint32_t at = __atomic_fetch_add(&sticky, 1, __ATOMIC_RELAXED);
+		if (at < kLinesSticky) slot = kLinesKept + at;
+	}
 	snprintf(cas_wifi_lines[slot], kLineBytes, "%u %u %d %s", seq, (uint32_t)(s7_now_ms() - s7_start_ms), level, line);
 	cas_wifi_s2[128] = seq + 1;
 	printf("cas-wifi7: %s\n", line);
@@ -785,6 +792,7 @@ void cas_wifi_logf(int level, const char *format, ...) {
 }
 void cas_wifi_report_step(int step) {s7_step(step);}
 extern void cas_wifi_net_start(const uint8_t mac[6]) __attribute__((weak_import));
+extern void cas_wifi_net_join_keyed(void) __attribute__((weak_import));
 
 // ---- the firmware's crash dump --------------------------------------------------------------------------------------------
 static bool s7_in_window(uint64_t pa, uint64_t n) {return pa >= arena.pa && n <= arena.bytes && pa - arena.pa <= arena.bytes - n;}
@@ -1000,6 +1008,7 @@ void cas_wifi_ath11k(vm_offset_t bar, vm_offset_t conf, vm_offset_t dma, uint64_
 				static const char digits[] = "0123456789abcdef";
 				for (unsigned i = 0; i < 32; ++i) {pmk[2 * i] = digits[cas_wifi_join_pmk[i] >> 4]; pmk[2 * i + 1] = digits[cas_wifi_join_pmk[i] & 15];}
 				pmk[64] = 0;
+				if (cas_wifi_net_join_keyed) cas_wifi_net_join_keyed();   // what the wireless daemon reads as the auth type
 				const int rc = nw_wifi_connect(cas_wifi_join_ssid, cas_wifi_join_ssid_len, 0, pmk, 64);
 				bzero(pmk, sizeof pmk);
 				s7_logf(6, "cas-wifi-join: attempt %u: %d", ++join_attempts, rc);

@@ -1,0 +1,121 @@
+cas: cas-necp-log=1 logs each distinct NECP path result (satisfied or not, why, the policy verdict, the routed
+interface, what the client asked for, and for a path left unsatisfied the unscoped default routes) to the Wi-Fi log and the message buffer; cas-necp-log=2 only Safari's, WebKit's
+and the resolver's. Nothing else changes.
+
+--- a/bsd/net/necp_client.c
++++ b/bsd/net/necp_client.c
+@@ -4433,6 +4433,104 @@
+ 	                                                                                        NECP_PARSED_PARAMETERS_FIELD_REQUIRED_AGENT |           \
+ 	                                                                                        NECP_PARSED_PARAMETERS_FIELD_REQUIRED_AGENT_TYPE)
+ 
++#if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
++#include <pexpert/pexpert.h>
++// cas: cas-necp-log=1 writes, to the Wi-Fi log (WifiAth11k.c) and the message buffer, each distinct path result a
++// process is given: whether it is satisfied, why not, the policy's verdict, the interface it routes through and what the
++// client asked for (an interface type, an agent type). A path the system calls unusable shows here with its cause.
++// cas-necp-log=2 writes only the browser's (Safari, WebKit) and the resolver's results.
++// Only the first 160 distinct results are written; nothing else changes.
++extern void cas_wifi_logf(int level, const char *format, ...) __printflike(2, 3) __attribute__((weak_import));
++
++static void
++cas_necp_report(proc_t proc, const struct necp_client_parsed_parameters *pp, const struct necp_aggregate_result *r,
++    u_int32_t flags, u_int32_t reason)
++{
++	static int mode = -1;
++	static u_int32_t seen[64], seen_at, written;
++	if (mode < 0) {
++		u_int32_t value = 0;
++		mode = PE_parse_boot_argn("cas-necp-log", &value, sizeof(value)) ? (int)value : 0;
++	}
++	if ((mode != 1 && mode != 2) || written >= 160) {
++		return;
++	}
++	const char *name = proc != PROC_NULL ? proc_best_name(proc) : "?";
++	if (mode == 2 && strnstr(name, "WebKit", 2 * MAXCOMLEN + 1) == NULL && strnstr(name, "Safari", 2 * MAXCOMLEN + 1) == NULL &&
++	    strncmp(name, "mDNSResponder", 13) != 0 && strncmp(name, "networkservicep", 15) != 0) {
++		return;
++	}
++	const int pid = proc != PROC_NULL ? proc_getpid(proc) : -1;
++	u_int32_t h = 2166136261u;
++	const u_int32_t key[] = {(u_int32_t)pid, flags, reason, r->routing_result, r->routed_interface_index,
++		                 pp->valid_fields, pp->flags, pp->required_interface_index, pp->required_interface_type};
++	for (size_t i = 0; i < sizeof(key) / sizeof(key[0]); i++) {
++		h = (h ^ key[i]) * 16777619u;
++	}
++	for (size_t i = 0; i < sizeof(seen) / sizeof(seen[0]); i++) {
++		if (seen[i] == h) {
++			return;
++		}
++	}
++	seen[seen_at++ % (sizeof(seen) / sizeof(seen[0]))] = h;
++	written++;
++	char line[150];
++	snprintf(line, sizeof(line), "necp %.16s[%d] %s f%x why%u res%u/%u if%u pol%u vf%x pf%x need-if%u/t%u",
++	    name, pid, (flags & NECP_CLIENT_RESULT_FLAG_SATISFIED) ? "ok" : "UNSAT",
++	    flags, reason, r->routing_result, r->routing_result_parameter.scoped_interface_index, r->routed_interface_index,
++	    r->policy_id, pp->valid_fields, pp->flags, pp->required_interface_index, pp->required_interface_type);
++	printf("cas-necp: %s\n", line);
++	if (&cas_wifi_logf) {
++		cas_wifi_logf(mode == 2 ? 8 : 6, "%s", line);
++	}
++	if (!(flags & NECP_CLIENT_RESULT_FLAG_SATISFIED)) {
++		// The unscoped default routes a path with no interface asked for goes by (necp.c looks up 0.0.0.0, then ::).
++		u_int32_t route_if[2] = {0, 0}, route_flags[2] = {0, 0};
++		for (int family = 0; family < 2; family++) {
++			union necp_sockaddr_union any;
++			memset(&any, 0, sizeof(any));
++			any.sa.sa_family = family == 0 ? AF_INET : AF_INET6;
++			any.sa.sa_len = family == 0 ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
++			struct rtentry *rt = rtalloc1_scoped(&any.sa, 0, 0, IFSCOPE_NONE);
++			if (rt != NULL) {
++				route_if[family] = rt->rt_ifp != NULL ? rt->rt_ifp->if_index : 0;
++				route_flags[family] = rt->rt_flags;
++				rtfree(rt);
++			}
++		}
++		snprintf(line, sizeof(line), "necp [%d] default route v4 if%u flags %x, v6 if%u flags %x", pid, route_if[0],
++		    route_flags[0], route_if[1], route_flags[1]);
++		printf("cas-necp: %s\n", line);
++		if (&cas_wifi_logf) {
++			cas_wifi_logf(mode == 2 ? 8 : 6, "%s", line);
++		}
++	}
++	if (pp->valid_fields & NECP_PARSED_PARAMETERS_FIELD_REQUIRED_AGENT_TYPE) {
++		snprintf(line, sizeof(line), "necp [%d] needs agent %.20s/%.20s", pid,
++		    pp->required_netagent_types[0].netagent_domain, pp->required_netagent_types[0].netagent_type);
++		printf("cas-necp: %s\n", line);
++		if (&cas_wifi_logf) {
++			cas_wifi_logf(mode == 2 ? 8 : 6, "%s", line);
++		}
++	}
++	for (int i = 0; i < NECP_MAX_NETAGENTS && i < 3; i++) {
++		if (uuid_is_null(r->netagents[i])) {
++			break;
++		}
++		char domain[NETAGENT_DOMAINSIZE] = {0}, type[NETAGENT_TYPESIZE] = {0};
++		uuid_t agent;
++		uuid_copy(agent, r->netagents[i]);
++		(void)netagent_get_agent_domain_and_type(agent, domain, type);
++		snprintf(line, sizeof(line), "necp [%d] agent %d %.20s/%.20s flags %x use %x", pid, i, domain, type,
++		    netagent_get_flags(agent), r->netagent_use_flags[i]);
++		printf("cas-necp: %s\n", line);
++		if (&cas_wifi_logf) {
++			cas_wifi_logf(mode == 2 ? 8 : 6, "%s", line);
++		}
++	}
++}
++#endif
++
+ static bool
+ necp_update_client_result(proc_t proc,
+     struct necp_fd_data *client_fd,
+@@ -4527,6 +4625,9 @@
+ 		// Clients without flows determine viability based on having some routable interface
+ 		flags |= NECP_CLIENT_RESULT_FLAG_SATISFIED;
+ 	}
++#if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
++	cas_necp_report(proc, parsed_parameters, &result, flags, reason);
++#endif
+ 
+ 	bool updated = FALSE;
+ 	u_int8_t *cursor = client->result;

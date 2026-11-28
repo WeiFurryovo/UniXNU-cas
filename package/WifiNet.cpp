@@ -16,6 +16,8 @@
 //  - cas-wifi-ping=<n> (default 4): once en0 has an IPv4 address, n ICMP echo requests to the router the DHCP server named,
 //    one a second, through a kernel ICMP datagram socket; their round trips go to the log. 0: none.
 //  - cas-wifi-net-names=1 (default 0): the first DNS names looked up and TLS server names opened go to the log.
+//  - cas-wifi-route=1 (default 0): from 30 s after en0 has an address, every 30 s an unscoped IPv4 default route
+//    through the router the DHCP server named, if there is none (a path naming no interface, as Safari's, needs one).
 // Steps (the board's): 37 en0 attached and the registry entries published, 38 en0 has an IPv4 address, 39 the router
 // answered a ping, 40 a host outside the private ranges accepted a TCP connection (its SYN-ACK came in: with the filter off, the
 // system is online); -37 the interface was not made, -39 no ping answered.
@@ -45,6 +47,7 @@ extern "C" {
 }
 #include <net/if_types.h>
 #include <netinet/in.h>
+#include <net/route.h>
 #include <sys/mbuf.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
@@ -116,6 +119,7 @@ bool gKeyed;   // the last join used a passphrase
 uint32_t gRxFrames, gRxErrors; int gRxLastError;
 uint32_t gRxNoBuffer, gRxChains, gRxLongest;   // frames dropped for want of a buffer, frames that took a chain, the longest frame
 uint32_t gFilter = 1, gPings = 4, gNames;        // cas-wifi-net-filter, cas-wifi-ping, cas-wifi-net-names
+uint32_t gDefaultRoute;                          // cas-wifi-route
 struct { uint32_t ip6, tcp, udp, other, shown; } gDropped;   // what the filter kept in
 uint8_t gRouter[4];                              // the router of the last DHCP acknowledgement
 int gAssocResult = kAssocOk;
@@ -302,6 +306,9 @@ void on_rx(const uint8_t *eth, size_t length) {
   if (done != length) { gRxNoBuffer++; mbuf_freem(m); return; }
   mbuf_pkthdr_setlen(m, length); mbuf_pkthdr_setrcvif(m, gIf);
   mbuf_pkthdr_setheader(m, mbuf_data(m)); mbuf_adj(m, 14);   // the stack wants the Ethernet header apart from the payload
+  // The stack does not show received frames to packet filters; the driver does. The address configuration resolves the router's
+  // hardware address with ARP through one, and without the answer it waits 60 s and publishes the service unresolved.
+  bpf_tap_in(gIf, DLT_EN10MB, m, mbuf_pkthdr_header(m), 14);
   struct ifnet_stat_increment_param inc; memset(&inc, 0, sizeof inc); inc.packets_in = 1; inc.bytes_in = static_cast<uint32_t>(length);
   const errno_t e = ifnet_input(gIf, m, &inc);
   if (e) { gRxErrors++; gRxLastError = e; } else gRxFrames++;
@@ -334,6 +341,7 @@ errno_t if_output(ifnet_t, mbuf_t m) {
   if (length >= 14 && length <= 2000) {
     uint8_t frame[2000]; mbuf_copydata(m, 0, length, frame);
     note_frame(frame, length, true);
+    bpf_tap_out(gIf, DLT_EN10MB, m, nullptr, 0);
     if (!ready()) gEarlyDrops++;
     else if (!allowed(frame, length)) {}
     else if (nw_wifi_tx(frame, length)) log(6, "wifi-net: a frame was dropped (queue full)");
@@ -385,6 +393,22 @@ void country(char cc[3]) {
         cc[0] = static_cast<char>(b.ie[o + 2]); cc[1] = static_cast<char>(b.ie[o + 3]); best = b.signal_dbm; break; }
   }
 }
+// Whether the association is protected: the last join the daemon asked for had a key, or (cas-wifi-join's, which the daemon did not ask
+// for) the joined network announces RSN (element 48). An open answer makes the captive network support rank the interface Never.
+bool keyed(const nw_wifi_status &st) {
+  if (gKeyed) return true;
+  if (st.state < NW_STA_ASSOC) return false;
+  nw_bss_info b; static unsigned told;
+  const int n = bss_count();
+  for (int i = 0; i < n; ++i) {
+    if (nw_wifi_bss_get(i, &b) || memcmp(b.bssid, st.bssid, 6)) continue;
+    for (unsigned o = 0; o + 2 <= b.ie_len && o + 2 + b.ie[o + 1] <= b.ie_len; o += 2 + b.ie[o + 1]) if (b.ie[o] == 48) return true;
+    if (told++ < 2) log(6, "wifi-net: joined network: no RSN in %u bytes of elements", b.ie_len);
+    return false;
+  }
+  if (told++ < 2) log(6, "wifi-net: joined network not among the %d networks", n);
+  return false;
+}
 int map_state(unsigned s) { switch (s) { case NW_STA_SCANNING: return 1; case NW_STA_AUTH: return 2; case NW_STA_ASSOC: case NW_STA_KEYS: return 3; case NW_STA_UP: return 4; default: return 0; } }
 
 int apple80211(bool set, apple80211req &rq) {
@@ -434,7 +458,10 @@ int apple80211(bool set, apple80211req &rq) {
   case kPower: w[0] = 1; w[1] = 1; w[2] = gPower ? 1 : 0; return copy_out(rq, w, 24);
   case kState: return answer_value(rq, static_cast<uint32_t>(gPower ? map_state(st.state) : 0));
   case kOpMode: return answer_value(rq, 1);   // station
-  case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x8 : 0; return copy_out(rq, w, 12);   // {version, lower: open system, upper: WPA2 personal or none}
+  case kAuthType: {   // {version, lower: open system, upper: WPA2 personal or none}
+    w[0] = 1; w[1] = 1; w[2] = keyed(st) ? 0x8 : 0;
+    static uint32_t told = ~0u; if (w[2] != told) { told = w[2]; log(6, "wifi-net: auth type answered: upper %x", w[2]); }
+    return copy_out(rq, w, 12); }
   case kPowerSave: return answer_value(rq, 0);
   case kCardCaps: {   // a bitmap, bit n in byte n / 8: AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short guard interval at 20 MHz
     static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
@@ -491,6 +518,12 @@ errno_t if_ioctl(ifnet_t, unsigned long cmd, void *data) {
     // the framework lists wireless interfaces by this media type
     m->ifm_current = IFM_IEEE80211 | IFM_AUTO; m->ifm_mask = 0; m->ifm_status = IFM_AVALID | (st.state == NW_STA_UP ? IFM_ACTIVE : 0);
     m->ifm_active = IFM_IEEE80211 | IFM_AUTO; m->ifm_count = 1;
+    return 0;
+  }
+  case SIOCGIFDEVMTU: {
+    // the device's MTU range, which the network configuration asks for: Ethernet's, fixed
+    struct ifreq *r = static_cast<struct ifreq *>(data);
+    r->ifr_devmtu.ifdm_current = 1500; r->ifr_devmtu.ifdm_min = 1280; r->ifr_devmtu.ifdm_max = 1500;
     return 0;
   }
   case SIOCSIFFLAGS: case SIOCSIFMTU: case SIOCADDMULTI: case SIOCDELMULTI: case SIOCSIFADDR: case SIOCSIFMEDIA: return 0;
@@ -689,10 +722,30 @@ void ping_router() {
   if (!answered) cas_wifi_report_step(-39);
 }
 
+// cas-wifi-route: what a configuration daemon would send on a routing socket: add 0.0.0.0/0 through the router,
+// unscoped. EEXIST: there is one already (the system's, or the last one added). Each new answer goes to the log.
+void add_default_route() {
+  static int last = -1;
+  socket_t so = nullptr;
+  errno_t e = sock_socket(PF_ROUTE, SOCK_RAW, 0, nullptr, nullptr, &so);
+  if (e || !so) { if (last != 1000 + e) log(3, "wifi-net: default route: no routing socket: %d", e); last = 1000 + e; return; }
+  struct { struct rt_msghdr h; struct sockaddr_in dst, gateway, mask; } m;
+  memset(&m, 0, sizeof m);
+  m.h.rtm_msglen = sizeof m; m.h.rtm_version = RTM_VERSION; m.h.rtm_type = RTM_ADD; m.h.rtm_seq = 1;
+  m.h.rtm_flags = RTF_UP | RTF_GATEWAY | RTF_STATIC; m.h.rtm_addrs = RTA_DST | RTA_GATEWAY | RTA_NETMASK;
+  m.dst.sin_len = m.gateway.sin_len = m.mask.sin_len = sizeof(struct sockaddr_in);
+  m.dst.sin_family = m.gateway.sin_family = AF_INET; memcpy(&m.gateway.sin_addr, gRouter, 4);
+  struct iovec iov = { &m, sizeof m }; struct msghdr msg; memset(&msg, 0, sizeof msg); msg.msg_iov = &iov; msg.msg_iovlen = 1;
+  size_t sent = 0; e = sock_send(so, &msg, 0, &sent);
+  sock_close(so);
+  if (e != last) log(6, "wifi-net: default route through the router: %s (%d)", !e ? "added" : e == EEXIST ? "there is one" : "refused", e);
+  last = e;
+}
+
 // Every second: IOKit's busy services until it is quiet, en0's address (step 38 on the first, then the pings); while joined,
 // every 10 s the address, the packet counts and the kinds of traffic.
 void trafficLog(void *, wait_result_t) {
-  uint32_t had = 0; bool pinged = false, online = false;
+  uint32_t had = 0; bool pinged = false, online = false; unsigned addressAt = 0;
   for (unsigned second = 1;; ++second) {
     IOSleep(1000); if (second % 3 == 0) log_busy();
     nw_wifi_status st; sta(st);
@@ -701,12 +754,14 @@ void trafficLog(void *, wait_result_t) {
       const uint8_t *b = reinterpret_cast<const uint8_t *>(&now);
       log(6, "wifi-net: en0 address %u.%u.%u.%u, router %u.%u.%u.%u", b[0], b[1], b[2], b[3], gRouter[0], gRouter[1], gRouter[2], gRouter[3]);
       if (now && !had) cas_wifi_report_step(38);
-      had = now;
+      had = now; addressAt = second;
     }
     if (st.state != NW_STA_UP) continue;
     if (now && !pinged && gPings && (gRouter[0] | gRouter[1] | gRouter[2] | gRouter[3])) { pinged = true; ping_router(); }
     if (!online && __atomic_load_n(&gOnline, __ATOMIC_ACQUIRE)) { online = true; log(6, "wifi-net: a public host accepted a TCP connection"); cas_wifi_report_step(40); }
     if (second % 10 == 0) log_traffic();
+    if (gDefaultRoute && now && (gRouter[0] | gRouter[1] | gRouter[2] | gRouter[3]) && second - addressAt >= 30 &&
+        (second - addressAt) % 30 == 0) add_default_route();
   }
 }
 
@@ -732,6 +787,7 @@ void net_early() {
   PE_parse_boot_argn("cas-wifi-net-filter", &gFilter, sizeof gFilter);
   PE_parse_boot_argn("cas-wifi-net-names", &gNames, sizeof gNames);
   PE_parse_boot_argn("cas-wifi-ping", &gPings, sizeof gPings);
+  PE_parse_boot_argn("cas-wifi-route", &gDefaultRoute, sizeof gDefaultRoute);
   if (gPings > 20) gPings = 20;
   void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
   if (!handle) { log(3, "wifi-net: network classes: no module handle"); return; }
@@ -772,6 +828,9 @@ extern "C" void cas_wifi_net_early(void) {
   const errno_t e = net_init_add(net_early);
   if (e) log(3, "wifi-net: net_init_add: %d", e);
 }
+
+// cas-wifi-join's join (the board's, not the daemon's) used a key: the auth type reads WPA2 personal as for one the daemon asked for.
+extern "C" void cas_wifi_net_join_keyed(void) { gKeyed = true; }
 
 // Once the module has a station interface (WifiAth11k.c, cas-wifi-net=1): en0's frames and requests go to it from now on.
 // Step 37, or -37 without en0.

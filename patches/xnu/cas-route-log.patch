@@ -1,0 +1,74 @@
+cas: cas-route-log=1 (or cas-necp-log=2) logs each default route (0.0.0.0, ::) a process adds, deletes or changes
+through a routing socket (scoped or not, the gateway, who asked, the answer) to the Wi-Fi log and the message buffer.
+Nothing else changes.
+
+--- a/bsd/net/rtsock.c
++++ b/bsd/net/rtsock.c
+@@ -308,6 +308,57 @@
+ };
+ 
+ /*ARGSUSED*/
++#if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
++#include <pexpert/pexpert.h>
++// cas: cas-route-log=1 (or cas-necp-log=2) writes, to the Wi-Fi log (WifiAth11k.c, kept from rotating) and the message buffer, each
++// default route (0.0.0.0 or ::) a process adds, deletes or changes through a routing socket: scoped or not, the gateway,
++// who asked and the answer. The first 64 only; nothing else changes.
++extern void cas_wifi_logf(int level, const char *format, ...) __printflike(2, 3) __attribute__((weak_import));
++
++static void
++cas_route_report(const struct rt_msghdr *rtm, const struct rt_addrinfo *info, unsigned int ifscope, int error)
++{
++	static int mode = -1;
++	static u_int32_t written;
++	if (mode < 0) {
++		u_int32_t value = 0;
++		mode = PE_parse_boot_argn("cas-route-log", &value, sizeof(value)) ? (int)value : 0;
++		if (mode == 0 && PE_parse_boot_argn("cas-necp-log", &value, sizeof(value)) && value == 2) {
++			mode = 1;
++		}
++	}
++	if (mode != 1 || written >= 64 || rtm == NULL || info->rti_info[RTAX_DST] == NULL) {
++		return;
++	}
++	if (rtm->rtm_type != RTM_ADD && rtm->rtm_type != RTM_DELETE && rtm->rtm_type != RTM_CHANGE) {
++		return;
++	}
++	const struct sockaddr *dst = info->rti_info[RTAX_DST], *gw = info->rti_info[RTAX_GATEWAY];
++	const bool v4 = dst->sa_family == AF_INET;
++	if (!(v4 && ((const struct sockaddr_in *)(const void *)dst)->sin_addr.s_addr == INADDR_ANY) &&
++	    !(dst->sa_family == AF_INET6 && IN6_IS_ADDR_UNSPECIFIED(&((const struct sockaddr_in6 *)(const void *)dst)->sin6_addr))) {
++		return;
++	}
++	written++;
++	char via[32] = "-";
++	if (gw != NULL && gw->sa_family == AF_INET) {
++		const u_int8_t *b = (const u_int8_t *)&((const struct sockaddr_in *)(const void *)gw)->sin_addr;
++		snprintf(via, sizeof(via), "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
++	} else if (gw != NULL) {
++		snprintf(via, sizeof(via), "af%u", gw->sa_family);
++	}
++	proc_t p = current_proc();
++	char line[150];
++	snprintf(line, sizeof(line), "route %s %s default via %s scope %u flags %x by %.16s[%d] -> %d",
++	    rtm->rtm_type == RTM_ADD ? "add" : rtm->rtm_type == RTM_DELETE ? "delete" : "change", v4 ? "v4" : "v6", via,
++	    ifscope, rtm->rtm_flags, p != PROC_NULL ? proc_best_name(p) : "?", p != PROC_NULL ? proc_getpid(p) : -1, error);
++	printf("cas-route: %s\n", line);
++	if (&cas_wifi_logf) {
++		cas_wifi_logf(8, "%s", line);
++	}
++}
++#endif
++
+ static int
+ route_output(struct mbuf *m, struct socket *so)
+ {
+@@ -749,6 +800,9 @@
+ 		senderr(EOPNOTSUPP);
+ 	}
+ flush:
++#if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
++	cas_route_report(rtm, &info, ifscope, error);
++#endif
+ 	if (rtm != NULL) {
+ 		if (error) {
+ 			rtm->rtm_errno = error;

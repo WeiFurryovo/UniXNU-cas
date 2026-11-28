@@ -778,6 +778,56 @@ bp_exit_record(const char *name, int rv, unsigned namespace_id, uint64_t code)
 	bp_exits[slot].code = code;
 }
 
+/* cas-necp-log=2 (cas-necp-log.patch) also writes how Safari's and WebKit's processes exit to the Wi-Fi log
+ * (WifiAth11k.c): the wait status (a signal in its low 7 bits) and the exit reason namespace and code, which tell a
+ * crash from a kill. The first 64 only. */
+extern void cas_wifi_logf(int level, const char *format, ...) __attribute__((weak_import));
+
+static int
+bp_has(const char *text, const char *part)
+{
+	unsigned i, j;
+
+	for (i = 0; text[i] != 0; i++) {
+		for (j = 0; part[j] != 0 && text[i + j] == part[j]; j++) {
+		}
+		if (part[j] == 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void
+bp_browser_exit(int pid, const char *name, int rv, unsigned namespace_id, uint64_t code)
+{
+	static volatile int mode = -1;
+	static volatile uint32_t written;
+	char key[BP_MAX_COLS + 1];
+	unsigned value = 0;
+
+	if (mode < 0) {
+		/* cas-necp-log=2, or cas-gpu-clients=2 (GpuProbe.cpp: the browser's GPU clients go to the same log) */
+		mode = PE_parse_boot_argn("cas-necp-log", &value, sizeof(value)) ? (int) value : 0;
+		value = 0;
+		if (PE_parse_boot_argn("cas-gpu-clients", &value, sizeof(value)) && value == 2) {
+			mode = 2;
+		}
+	}
+	if (mode != 2 || !&cas_wifi_logf) {
+		return;
+	}
+	bp_copy_probed(key, name, 32);
+	if (!bp_has(key, "WebKit") && !bp_has(key, "Safari")) {
+		return;
+	}
+	if (__atomic_fetch_add(&written, 1, __ATOMIC_RELAXED) >= 64) {
+		return;
+	}
+	cas_wifi_logf(8, "exit %s[%d] status %x signal %d ns %u code %llx", key, pid, (unsigned) rv, rv & 0x7f, namespace_id,
+	    (unsigned long long) code);
+}
+
 void
 boot_progress_exit(int pid, const char *name, int rv, unsigned namespace_id, uint64_t code)
 {
@@ -786,6 +836,7 @@ boot_progress_exit(int pid, const char *name, int rv, unsigned namespace_id, uin
 
 	bp_exit_record(name, rv, namespace_id, code);
 	bp_xpc_exit(pid, name, rv);
+	bp_browser_exit(pid, name, rv, namespace_id, code);
 
 	bp_out_begin(&out, line);
 	bp_out_puts(&out, "EXIT: ");
