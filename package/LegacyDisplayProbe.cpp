@@ -242,10 +242,34 @@ extern "C" unsigned native_legacy_prepare_report(char *out,unsigned cap) {
         (unsigned long long)(native_legacy_prepare_wait_us/1000),vsyncHz,(unsigned long long)vsyncEvents[1],(unsigned long long)vsyncEvents[0],
         (unsigned long long)vsyncEvents[2],(unsigned long long)vsyncEvents[3],(unsigned long long)vsyncEvents[4],(unsigned long long)vsyncEvents[5]);
 }
+extern "C" void cas_wifi_logf(int level,const char *fmt,...) __attribute__((weak_import,format(printf,2,3)));   // WifiAth11k.c
+// cas-gpu-clients=2: the first 12 rejected swaps and then every 1024th go to the Wi-Fi log with what the validator read (Maps in
+// loc-005: IOMobileFramebuffer's "verify_swap failed" on every frame while the map draws, the reason not visible without the banner).
+static void logRejectedSwap(void) {
+    static int enabled=-1;
+    if(enabled<0){unsigned v=0;enabled=&cas_wifi_logf && PE_parse_boot_argn("cas-gpu-clients",&v,sizeof v) && v==2;}
+    const uint32_t n=native_legacy_swap_rejected_count;
+    if(!enabled || (n>12 && (n&1023)))return;
+    cas_wifi_logf(8,"swap rej %u (ok %u) reason %u surfaces %d%d%d%d class %.20s",n,native_legacy_swap_accepted_count,
+        native_legacy_rej_reason,native_legacy_rej_surfaces[0]!=0,native_legacy_rej_surfaces[1]!=0,native_legacy_rej_surfaces[2]!=0,
+        native_legacy_rej_surfaces[3]!=0,native_legacy_rej_class);
+    cas_wifi_logf(8,"swap rej state %x %x %x options %x %x %x size %ux%u",native_legacy_rej_state[0],native_legacy_rej_state[1],
+        native_legacy_rej_state[2],native_legacy_rej_options[0],native_legacy_rej_options[1],native_legacy_rej_options[2],
+        native_legacy_rej_size[0],native_legacy_rej_size[1]);
+    cas_wifi_logf(8,"swap rej rects %u,%u %ux%u / %u,%u %ux%u",native_legacy_rej_rects[0][0],native_legacy_rej_rects[0][1],
+        native_legacy_rej_rects[0][2],native_legacy_rej_rects[0][3],native_legacy_rej_rects[1][0],native_legacy_rej_rects[1][1],
+        native_legacy_rej_rects[1][2],native_legacy_rej_rects[1][3]);
+    if(native_legacy_rej_reason>=4 && native_legacy_rej_reason<=8)
+        cas_wifi_logf(8,"swap rej surface %llux%llu fmt %08x planes %llu stride %llu alloc %llu bytes %llu",
+            (unsigned long long)native_legacy_rej_surface[0],(unsigned long long)native_legacy_rej_surface[1],
+            (unsigned)native_legacy_rej_surface[2],(unsigned long long)native_legacy_rej_surface[3],
+            (unsigned long long)native_legacy_rej_surface[4],(unsigned long long)native_legacy_rej_surface[5],
+            (unsigned long long)native_legacy_rej_surface[6]);
+}
 void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const void *request,const void *surface) {
     if(accepted)native_legacy_swap_stage(0);
     if(accepted)native_legacy_swap_accepted_count=native_legacy_swap_accepted_count+1;
-    else {native_legacy_swap_rejected_count=native_legacy_swap_rejected_count+1;recordRejectedSwap(reason,request,surface);}
+    else {native_legacy_swap_rejected_count=native_legacy_swap_rejected_count+1;recordRejectedSwap(reason,request,surface);logRejectedSwap();}
     native_legacy_swap_validation_calls=native_legacy_swap_validation_calls+1;
     native_legacy_swap_validation_result=accepted;native_legacy_swap_validation_reason=reason;
     if(accepted && native_legacy_swap_accepted_count==1)displayStage("DISPLAY first swap accepted");
