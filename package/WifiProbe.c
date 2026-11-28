@@ -36,6 +36,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include "qbt_transport.h"   // QcaBluetooth's transport interface (BSD-2-Clause-Patent), QbtTransport.c
 
 // Built with BootProgressMin.c's osfmk flags, where the BSD headers clash; declared as BootProgressMin.c does.
 typedef uintptr_t vm_offset_t;
@@ -50,6 +51,8 @@ extern void thread_deallocate(void *thread);
 extern void IOSleep(unsigned milliseconds);
 extern void IODelay(unsigned microseconds);
 extern void *memcpy(void *destination, const void *source, size_t bytes);
+extern void *memset(void *destination, int value, size_t bytes);
+extern size_t strlen(const char *string);
 
 char cas_wifi_short[3][48];
 volatile uint32_t cas_wifi_state[32];
@@ -1280,10 +1283,12 @@ static bool bt_write(const uint8_t *bytes, unsigned n) {
 		    rd(bt_se, kGeniTxFifoStatus));
 	return irq & 1;
 }
-static void bt_exchange(const char *what, const uint8_t *command, unsigned n, unsigned ms) {
-	uint8_t answer[64];
-	if (!bt_write(command, n)) return;
-	bt_dump(what, answer, bt_read(answer, sizeof answer, ms));
+static uint8_t bt_answer[64];   // the last exchange's answer
+static unsigned bt_exchange(const char *what, const uint8_t *command, unsigned n, unsigned ms) {
+	if (!bt_write(command, n)) return 0;
+	const unsigned got = bt_read(bt_answer, sizeof bt_answer, ms);
+	bt_dump(what, bt_answer, got);
+	return got;
 }
 
 // gcc_qupv3_wrap0_s6_clk_src from GPLL0 even (300 MHz) x m/n: M m, N register ~(n - m), D register ~(2d) with d = n
@@ -1339,16 +1344,42 @@ static bool bt_download(const char *what, const uint8_t *data, uint32_t size) {
 	bt_dump("last answer", last, last_n);
 	return true;
 }
-static void bt_stage2(void) {
-	if (cas_qca6390_bt_patch_size < 16 || cas_qca6390_bt_nvm_size < 4) {cas_wifi_logf(8, "bt2: no firmware in this build"); return;}
+// cas-hci=1: the controller's public address (network order), the NVM's default (tag 2, ad:5a:00:00:00:00 read the other way
+// round, a placeholder) replaced before the download; WifiNet.cpp publishes it as the device tree's local-mac-address.
+// Locally made, as the Wi-Fi's 02:ca:5a:00:00:01.
+const uint8_t cas_bt_address[6] = {0x02, 0xca, 0x5a, 0x00, 0x00, 0x02};
+static unsigned bt_hci;
+static uint8_t bt_nvm[8192];
+// The NVM with tag 2 (6 bytes, the address lowest byte first) set to cas_bt_address; false if it has no such tag. TLV: type,
+// 24-bit length, then tags of 2-byte id, 2-byte length, 8 reserved bytes and the data.
+static bool bt_nvm_address(const uint8_t *nvm, uint32_t size) {
+	if (size > sizeof bt_nvm) return false;
+	memcpy(bt_nvm, nvm, size);
+	const uint32_t end = 4 + (nvm[1] | nvm[2] << 8 | (uint32_t)nvm[3] << 16);
+	for (uint32_t at = 4; at + 12 <= end && end <= size;) {
+		const unsigned tag = bt_nvm[at] | bt_nvm[at + 1] << 8, length = bt_nvm[at + 2] | bt_nvm[at + 3] << 8;
+		if (at + 12 + length > end) break;
+		if (tag == 2 && length == 6) {
+			for (unsigned i = 0; i < 6; ++i) bt_nvm[at + 12 + i] = cas_bt_address[5 - i];
+			return true;
+		}
+		at += 12 + length;
+	}
+	return false;
+}
+// True when the patched controller answered the version request.
+static bool bt_stage2(void) {
+	if (cas_qca6390_bt_patch_size < 16 || cas_qca6390_bt_nvm_size < 4) {cas_wifi_logf(8, "bt2: no firmware in this build"); return false;}
 	const uint8_t *patch = cas_qca6390_bt_patch;
 	bt_mode = patch[14];
 	cas_wifi_logf(8, "bt2: rampatch type %u length %u mode %u product %x rom %x patch %x", patch[0],
 	    patch[1] | patch[2] << 8 | patch[3] << 16, bt_mode, patch[16] | patch[17] << 8, patch[18] | patch[19] << 8,
 	    patch[20] | patch[21] << 8);
-	if (!bt_download("rampatch", patch, cas_qca6390_bt_patch_size)) return;
+	if (!bt_download("rampatch", patch, cas_qca6390_bt_patch_size)) return false;
 	IOSleep(10);   // btqca.c: time for the controller to get ready for the NVM
-	if (!bt_download("nvm", cas_qca6390_bt_nvm, cas_qca6390_bt_nvm_size)) return;
+	const bool addressed = bt_hci && bt_nvm_address(cas_qca6390_bt_nvm, cas_qca6390_bt_nvm_size);
+	if (bt_hci && !addressed) cas_wifi_logf(8, "bt2: the NVM has no address tag: the controller keeps its default");
+	if (!bt_download("nvm", addressed ? bt_nvm : cas_qca6390_bt_nvm, cas_qca6390_bt_nvm_size)) return false;
 	// The NVM's HCI tag (17) names the UART rate in its second byte for these chips: 0x11, 3.2 Mbaud, which the controller takes
 	// at the next HCI Reset: it reads that reset at 115200 and answers at the new rate (bt-005: one 0xff at 115200; bt-006, the
 	// host switched first: silence). The host follows: the receiver stops (cancel, then abort), the root goes to 102.4 MHz
@@ -1371,7 +1402,178 @@ static void bt_stage2(void) {
 	    dropped, rd(bt_g17, 0x734), updated, div);
 	IOSleep(10);
 	bt_exchange("patched reset", reset, sizeof reset, 1000);
-	bt_exchange("patched version", version, sizeof version, 300);
+	return bt_exchange("patched version", version, sizeof version, 300) >= 21 && bt_answer[1] == 0x0e && !bt_answer[6];
+}
+
+// ---- Bluetooth, stage 3 (cas-hci=1): the controller stays on for Apple's bluetoothd, H4 through UART.SK ------------------
+// QbtTransport.c (QcaBluetooth's transport, APSL-2.0) is the kernel pipe bluetoothd opens; this thread owns the UART: bytes
+// from the RX FIFO go up as they come, what the transport queued goes out. Both directions pass an H4 framer, which only
+// marks packet boundaries: between packets the controller sends in-band sleep bytes (Qualcomm IBS: 0xfe sleep, 0xfd wake,
+// 0xfc wake acknowledged), which are not H4 and stay here. A wake is acknowledged at once; the host never sends a sleep
+// indication, so the controller's receiver stays awake and the host need not wake it. The engine's RFR follows the RX FIFO
+// (watermark 30 words): while bluetoothd lags, the controller is held off instead of data being lost. Polled: 1 ms, 5 ms after
+// a second idle. The first commands and events are logged (bt3: lines, ">" host, "<" controller).
+struct bt_h4 {uint8_t type, header[4], payload[4]; bool body; unsigned have, need; uint32_t left, packets;};
+static uint32_t bt_ibs[3], bt_unknown, bt_traced;
+static char bt_trace[112];
+static unsigned bt_trace_at;
+static void bt_trace_flush(void) {
+	if (!bt_trace_at) return;
+	cas_wifi_logf(bt_traced < 160 ? 8 : 6, "bt3:%s", bt_trace);
+	bt_trace_at = 0;
+}
+static void bt_trace_add(const char *entry) {
+	if (bt_traced >= 600) return;
+	++bt_traced;
+	const unsigned n = (unsigned)strlen(entry);
+	if (bt_trace_at + n + 2 > sizeof bt_trace) bt_trace_flush();
+	bt_trace_at += (unsigned)snprintf(bt_trace + bt_trace_at, sizeof bt_trace - bt_trace_at, " %s", entry);
+}
+static void bt_packet(const struct bt_h4 *p, bool host) {
+	char e[24];
+	const unsigned h0 = p->header[0], h1 = p->header[1];
+	if (p->type == 1) snprintf(e, sizeof e, ">%04x", h0 | h1 << 8);
+	else if (p->type == 4 && h0 == 0x0e) snprintf(e, sizeof e, "<%04x:%02x", p->payload[1] | p->payload[2] << 8, p->payload[3]);
+	else if (p->type == 4 && h0 == 0x0f) snprintf(e, sizeof e, "<s%04x:%02x", p->payload[2] | p->payload[3] << 8, p->payload[0]);
+	else if (p->type == 4) snprintf(e, sizeof e, "<e%02x.%02x", h0, p->payload[0]);
+	else if (p->packets < 4) snprintf(e, sizeof e, "%c%c%u", host ? '>' : '<', p->type == 2 ? 'a' : p->type == 3 ? 's' : 'i',
+	    p->have + 0);
+	else return;
+	bt_trace_add(e);
+}
+// The first bytes of each direction as they are (bt3r: controller, bt3t: host): what the framer and the trace
+// make of them can be checked against the wire. 24 a line: the log's lines hold 128 bytes.
+static void bt_raw(const uint8_t *bytes, unsigned n, bool host) {
+	static uint8_t line[2][24];
+	static unsigned at[2], total[2];
+	const unsigned d = host, budget = host ? 256 : 512;
+	for (unsigned i = 0; i < n && total[d] < budget; ++i) {
+		line[d][at[d]++] = bytes[i];
+		++total[d];
+		if (at[d] == 24 || total[d] == budget) {
+			char hex[3 * 24 + 1];
+			for (unsigned k = 0; k < at[d]; ++k) snprintf(hex + 3 * k, 4, " %02x", line[d][k]);
+			cas_wifi_logf(8, "bt3%c %u:%s", host ? 't' : 'r', total[d] - at[d], hex);
+			at[d] = 0;
+		}
+	}
+}
+// One byte through the framer: true if it belongs to an H4 packet (or to nothing the framer knows), false for an IBS byte.
+static bool bt_frame(struct bt_h4 *p, uint8_t b, bool host) {
+	if (!p->type) {
+		if (!host && b >= 0xfc && b <= 0xfe) {++bt_ibs[b - 0xfc]; return false;}
+		static const uint8_t headers[6] = {0, 3, 4, 3, 2, 4};
+		if (b < 1 || b > 5) {++bt_unknown; return true;}
+		p->type = b; p->body = false; p->have = 0; p->need = headers[b]; p->left = 0;
+		return true;
+	}
+	if (!p->body) {
+		p->header[p->have++] = b;
+		if (p->have < p->need) return true;
+		const uint8_t *h = p->header;
+		p->left = p->type == 1 || p->type == 3 ? h[2] : p->type == 4 ? h[1] : p->type == 2 ? (uint32_t)(h[2] | h[3] << 8)
+		    : (uint32_t)(h[2] | (h[3] & 0x3f) << 8);
+		memset(p->payload, 0, sizeof p->payload);
+		p->have = 0; p->body = true;
+	} else {
+		if (p->have < sizeof p->payload) p->payload[p->have] = b;
+		++p->have; --p->left;
+	}
+	if (!p->left) {
+		if (p->type == 1 || p->type == 4) bt_packet(p, host);
+		++p->packets; p->type = 0;
+	}
+	return true;
+}
+// What the RX FIFO holds now (at most its 32 words), without waiting.
+static unsigned bt_read_once(uint8_t buffer[128]) {
+	const uint32_t status = rd(bt_se, kGeniRxFifoStatus), words = status & 0x1ffffff, last = status >> 28 & 7;
+	unsigned n = 0;
+	for (uint32_t w = 0; w < words && w < 32; ++w) {
+		const uint32_t word = rd(bt_se, kGeniRxFifo);
+		const unsigned bytes = w + 1 == words && status >> 31 && last ? last : 4;
+		for (unsigned b = 0; b < bytes; ++b) buffer[n++] = (uint8_t)(word >> 8 * b);
+	}
+	if (words) wr(bt_se, kGeniSClear, rd(bt_se, kGeniSIrq) & (3u << 26));
+	return n;
+}
+// A transfer that did not finish (CTS held off): the primary sequencer is cancelled, aborted if that does not take.
+static void bt_tx_cancel(void) {
+	wr(bt_se, kGeniMCtrl, 1u << 2);
+	IOSleep(2);
+	if (rd(bt_se, kGeniStatus) & 1) {wr(bt_se, kGeniMCtrl, 1u << 1); IOSleep(2);}
+	cas_wifi_logf(8, "bt3: tx cancelled: m_irq %x status %x", rd(bt_se, kGeniMIrq), rd(bt_se, kGeniStatus));
+	wr(bt_se, kGeniMClear, ~0u);
+}
+static volatile uint32_t bt_power_asked;
+static void bt_sk_wake(void *context) {(void)context;}
+static int bt_sk_power(void *context, bool on) {
+	(void)context;
+	if (on) __atomic_store_n(&bt_power_asked, 1, __ATOMIC_RELEASE);
+	return 0;
+}
+extern uint64_t bt_sk_kicks_tx, bt_sk_kicks_rx;
+extern uint64_t mach_absolute_time(void);
+static void bt_stage3(void) {
+	static const struct qbt_transport_ops ops = {.context = 0, .wake = bt_sk_wake, .power = bt_sk_power};
+	const int init = qbt_transport_init(&ops);
+	qbt_transport_boot_result(0, "htbtfw20.tlv", 3200000);
+	cas_wifi_logf(8, "bt3: the controller is up for bluetoothd (transport init %d, activity %u/%u/%u/%u)", init,
+	    qbt_transport_activity[0], qbt_transport_activity[1], qbt_transport_activity[2], qbt_transport_activity[3]);
+	static struct bt_h4 rx, tx;
+	static uint8_t up[512], down[1024];
+	unsigned up_at = 0, up_n = 0, idle = 0;
+	uint32_t rx_bytes = 0, tx_bytes = 0, refused = 0, unsent = 0, last_report = 0, seconds = 0, acked = 0;
+	uint64_t next = mach_absolute_time();
+	for (;;) {
+		bool busy = false;
+		if (__atomic_exchange_n(&bt_power_asked, 0, __ATOMIC_ACQ_REL)) qbt_transport_power_result(true, 0, "htbtfw20.tlv", 3200000);
+		if (up_at == up_n) {
+			uint8_t raw[128];
+			const unsigned n = bt_read_once(raw);
+			up_at = up_n = 0;
+			bool wake = false;
+			for (unsigned i = 0; i < n; ++i) {
+				if (bt_frame(&rx, raw[i], false)) up[up_n++] = raw[i];
+				else if (raw[i] == 0xfd) wake = true;
+			}
+			rx_bytes += n;
+			bt_raw(raw, n, false);
+			if (wake) {static const uint8_t ack = 0xfc; if (bt_write(&ack, 1)) ++acked;}
+			busy = n != 0;
+		}
+		if (up_at < up_n) {
+			const uint32_t taken = qbt_transport_receive(up + up_at, up_n - up_at);
+			up_at += taken;
+			if (up_at < up_n) ++refused;
+			busy = busy || taken;
+		}
+		if (qbt_transport_tx_pending()) {
+			const uint32_t n = qbt_transport_tx_take(down, sizeof down);
+			for (uint32_t i = 0; i < n; ++i) bt_frame(&tx, down[i], true);
+			bt_raw(down, n, true);
+			if (n && !bt_write(down, n)) {++unsent; bt_tx_cancel();}
+			tx_bytes += n;
+			busy = busy || n;
+		}
+		idle = busy ? 0 : idle + 1;
+		if (!busy) IOSleep(idle > 1000 ? 5 : 1);
+		// Once a second: the trace line out if quiet; every 30 s a status line while anything changed.
+		const uint64_t now = mach_absolute_time();
+		if (now - next < (1ull << 63)) {
+			next = now + 19200000;   // the 19.2 MHz system counter
+			if (idle) bt_trace_flush();
+			const uint32_t sum = rx_bytes + tx_bytes + bt_ibs[0] + bt_ibs[1] + bt_ibs[2] + qbt_transport_activity[2] +
+			    qbt_transport_activity[3];
+			if (++seconds % 30 == 0 && sum != last_report) {
+				last_report = sum;
+				cas_wifi_logf(8, "bt3: %us rx %u tx %u pk %u/%u ibs %u/%u/%u ack %u unk %u ref %u uns %u act %u/%u/%u/%u k %u/%u",
+				    seconds, rx_bytes, tx_bytes, rx.packets, tx.packets, bt_ibs[2], bt_ibs[1], bt_ibs[0], acked, bt_unknown,
+				    refused, unsent, qbt_transport_activity[0], qbt_transport_activity[1], qbt_transport_activity[2],
+				    qbt_transport_activity[3], (uint32_t)bt_sk_kicks_tx, (uint32_t)bt_sk_kicks_rx);
+			}
+		}
+	}
 }
 static void bt_stage1(void *argument, int wait) {
 	(void)argument; (void)wait;
@@ -1431,7 +1633,7 @@ static void bt_stage1(void *argument, int wait) {
 	}
 	if (rd(bt_se, kUartTxCfg) & 2) bt_exchange("reset (no cts)", reset, sizeof reset, 300);
 	bt_exchange("version", version, sizeof version, 300);
-	if (!(rd(bt_se, kUartTxCfg) & 2)) bt_stage2();
+	if (!(rd(bt_se, kUartTxCfg) & 2) && bt_stage2() && bt_hci) bt_stage3();   // stage 3 does not return
 	cas_wifi_logf(8, "bt1: end status %x m_irq %x s_irq %x rx fifo %x", rd(bt_se, kGeniStatus), rd(bt_se, kGeniMIrq),
 	    rd(bt_se, kGeniSIrq), rd(bt_se, kGeniRxFifoStatus));
 	wr(bt_se, kUartManualRfr, kRfrNotReady);
@@ -1443,6 +1645,8 @@ done:
 void cas_bt_snapshot(void);
 void cas_bt_snapshot(void) {
 	if (!&cas_wifi_logf) return;
+	unsigned hci = 0;
+	bt_hci = PE_parse_boot_argn("cas-hci", &hci, sizeof hci) && hci == 1;
 	enum {kSe = 0x00998000};
 	const vm_offset_t g17 = ml_io_map(kGcc + 0x17000, 0x1000), g23 = ml_io_map(kGcc + 0x23000, 0x1000),
 	    g52 = ml_io_map(kGcc + 0x52000, 0x1000);

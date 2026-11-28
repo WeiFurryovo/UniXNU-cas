@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // From UniXNU-sheng@08cde20edc3254ed6f7df8d0f5384fb887786e8f package/BootWatchdogPolicy.c; the additions are the call to
 // cas_ca_prefs_plant() and cas_location_prefs_plant() (CaPrefs.c, cas-fb-8bit, cas-loc), cas_rtc_attach() (CasRtc.c, cas-rtc), cas_clock_floor() (cas-clock) and
-// cas_data_migrate() (cas-migrate), which need
+// cas_data_migrate() (cas-migrate) and the BlueTool overlay (cas-hci), which need
 // the same moment: Data mounted, nothing running yet.
 // Explicit temporary bring-up policy for an unavailable watchdog backend.
 // Runs after writable scratch Data mounts, before the unchanged launchd exec.
@@ -11,6 +11,8 @@
 #include <sys/sysproto.h>
 #include <sys/fcntl.h>
 #include <sys/stat.h>
+#include <sys/mount.h>
+#include <sys/vnode.h>
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
 
@@ -76,11 +78,13 @@ static int listed(const char *list,const char *c,const char *e) {
  return 0;
 }
 
-// One comma-separated label at *c into the policy as a disabled key, unless it is in keep; advances *c past it.
+// One comma-separated label at *c into the policy as a disabled key, unless it is in keep; advances *c past it. A label without
+// a dot is Apple's: "com.apple." goes in front (sheng-disable-jobs=cryptexd,routined).
 static int append_job(const char **cursor,const char *keep) {
  const char *c=*cursor,*e=c;while(*e && *e!=',')++e;
+ int dotted=0;for(const char *d=c;d<e;++d)if(*d=='.')dotted=1;
  if(e>c && !listed(keep,c,e)) {
-  if(strlcat(policy,"<key>",sizeof(policy))>=sizeof(policy))return EINVAL;
+  if(strlcat(policy,dotted?"<key>":"<key>com.apple.",sizeof(policy))>=sizeof(policy))return EINVAL;
   size_t at=strlen(policy);if(at+(size_t)(e-c)+1>=sizeof(policy))return EINVAL;
   memcpy(policy+at,c,(size_t)(e-c));policy[at+(size_t)(e-c)]=0;
   if(strlcat(policy,"</key><true/>",sizeof(policy))>=sizeof(policy))return EINVAL;
@@ -124,6 +128,44 @@ static void cas_data_migrate(proc_t p,uint64_t scratch) {
  printf("cas-migrate: %d\n",cas_migrate_status);
 }
 
+// cas-hci=1: the addon's bluetooth-bin (scripts/build-bluetool.py: cas's BlueTool, which starts the QCA6390 controller through
+// QbtTransport.c's kern.qbt_power_on) goes over /usr/sbin as a read-only union, so launchd's unchanged com.apple.BlueTool job runs it
+// in place of the stock Broadcom-only BlueTool. The bindfs mount is the GPU addon's (patches/xnu/zzy-native-gpu-addon-mount.patch,
+// native_bindfs_boot_mount). Its stage (1 source found, 2 mounted, 3 lower bluetoothd visible, 4 marker visible) and error go to the
+// boot log and the Wi-Fi log; a failure leaves the stock BlueTool and never stops the boot.
+extern volatile int native_bindfs_boot_mount;
+extern int mount(proc_t,struct mount_args *,int32_t *);
+extern void cas_wifi_logf(int level,const char *format,...) __attribute__((weak_import));
+volatile int cas_bluetool_stage,cas_bluetool_status;
+static int cas_bluetool_lookup(const char *path) {
+ vnode_t vp=NULLVP;
+ int error=vnode_lookup(path,0,&vp,vfs_context_current());
+ if(!error)vnode_put(vp);
+ return error;
+}
+static void cas_bluetool_mount(proc_t p,uint64_t scratch) {
+ static const char source[]="/private/var/ngpu/bluetooth-bin",point[]="/usr/sbin";
+ int error=cas_bluetool_lookup(source);
+ if(!error) {
+  cas_bluetool_stage=1;
+  // Clear of the cache-mount slots at +0x400..+0x6ff and of the fstat buffer at +0x800.
+  struct mount_args request={.type=scratch+0xc00,.path=scratch+0xc20,.flags=MNT_RDONLY|MNT_UNION,.data=scratch+0xd00};
+  int32_t result=0;
+  if(!(error=copyout("bindfs",request.type,7)) && !(error=copyout(point,request.path,sizeof(point))) &&
+     !(error=copyout(source,request.data,sizeof(source)))) {
+   native_bindfs_boot_mount=1;
+   error=mount(p,&request,&result);
+   native_bindfs_boot_mount=0;
+  }
+ }
+ if(!error){cas_bluetool_stage=2;error=cas_bluetool_lookup("/usr/sbin/bluetoothd");}
+ if(!error){cas_bluetool_stage=3;error=cas_bluetool_lookup("/usr/sbin/CasBlueTool.runtime");}
+ if(!error)cas_bluetool_stage=4;
+ cas_bluetool_status=error;
+ printf("cas-bluetool: stage %d error %d\n",cas_bluetool_stage,error);
+ if(&cas_wifi_logf)cas_wifi_logf(8,"bt: BlueTool overlay stage %d error %d",cas_bluetool_stage,error);
+}
+
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  proc_t p=process;
  int enabled=0,error=0,fd=-1;int32_t result=0;
@@ -139,6 +181,11 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  unsigned loc=0;
  if(PE_parse_boot_argn("cas-loc",&loc,sizeof(loc)) && loc==1 && strlcat(keep,keep[0]?",locationd":"locationd",sizeof(keep))>=sizeof(keep))
   return EINVAL;
+ // cas-hci=1 gives bluetoothd a controller (WifiProbe.c's stage 3, UART.SK): it stays enabled with it.
+ unsigned hci=0;
+ if(PE_parse_boot_argn("cas-hci",&hci,sizeof(hci)) && hci==1 && strlcat(keep,keep[0]?",bluetoothd":"bluetoothd",sizeof(keep))>=sizeof(keep))
+  return EINVAL;
+ if(hci==1)cas_bluetool_mount(p,scratch);
  if(enabled!=1)enabled=0;
  for(const char *c=jobs;*c;++c)if(!((*c>='a'&&*c<='z')||(*c>='A'&&*c<='Z')||(*c>='0'&&*c<='9')||*c=='.'||*c=='-'||*c==','))return EINVAL;
  for(const char *c=keep;*c;++c)if(!((*c>='a'&&*c<='z')||(*c>='A'&&*c<='Z')||(*c>='0'&&*c<='9')||*c=='.'||*c=='-'||*c==','))return EINVAL;

@@ -765,6 +765,34 @@ void trafficLog(void *, wait_result_t) {
   }
 }
 
+// cas-hci=1 (WifiProbe.c's Bluetooth stage 3): what Apple's bluetoothd looks for before it opens UART.SK. An IOService named
+// "bluetooth" with transport-encoding (1, plain H4), and the device tree's bluetooth node (cas.dts: /arm-io/bluetooth; j120's
+// is /arm-io/uart3/bluetooth, encoding 3 and 3000000 for its Broadcom part) with the speed the bring-up sets, 3200000 (bluetoothd's TIOCSETA must name it,
+// QbtTransport.c refuses any other), and the controller's address. The kernel control is registered now, the controller
+// pending until stage 3 reports (after the Wi-Fi's first frame).
+extern "C" const uint8_t cas_bt_address[6];
+extern "C" int qbt_transport_listen(uint32_t baud);
+void bt_publish() {
+  unsigned hci = 0;
+  if (!PE_parse_boot_argn("cas-hci", &hci, sizeof hci) || hci != 1) return;
+  const uint32_t encoding = 1, speed = 3200000;
+  if (IORegistryEntry *node = IORegistryEntry::fromPath("/arm-io/bluetooth", gIODTPlane)) {
+    node->setProperty("transport-encoding", const_cast<uint32_t *>(&encoding), sizeof encoding);
+    node->setProperty("transport-speed", const_cast<uint32_t *>(&speed), sizeof speed);
+    node->setProperty("local-mac-address", const_cast<uint8_t *>(cas_bt_address), 6);
+    node->release();
+  } else log(4, "bt: no /arm-io/bluetooth in the device tree");
+  IOService *nub = OSTypeAlloc(IOService);
+  if (nub && nub->init()) {
+    nub->setProperty("transport-encoding", const_cast<uint32_t *>(&encoding), sizeof encoding);
+    nub->setProperty("transport-speed", const_cast<uint32_t *>(&speed), sizeof speed);
+    nub->setProperty("local-mac-address", const_cast<uint8_t *>(cas_bt_address), 6);
+    nub = publish(nub, IOService::getPlatform(), "bluetooth");
+  } else OSSafeReleaseNULL(nub);
+  const int e = qbt_transport_listen(speed);
+  log(6, "bt: bluetooth service %s, UART.SK control %d", nub ? "published" : "not published", e);
+}
+
 // At boot, from net_init_run (cas_wifi_net_early registers it): the classes above register with the kernel's module (their
 // initializer was taken out of __mod_init_func, as the other late classes'), then en0 and its registry entries are made, the
 // link down. The hardware address is the one WifiAth11k.c gives the radio (cas-wifi-mac, default 02:ca:5a:00:00:01).
@@ -784,6 +812,7 @@ void net_early() {
     if (!wlan->getProperty("local-mac-address")) wlan->setProperty("local-mac-address", gMac, sizeof gMac);
     wlan->release();
   } else log(4, "wifi-net: no /arm-io/wlan in the device tree: launchd will not start the wireless daemon");
+  bt_publish();
   PE_parse_boot_argn("cas-wifi-net-filter", &gFilter, sizeof gFilter);
   PE_parse_boot_argn("cas-wifi-net-names", &gNames, sizeof gNames);
   PE_parse_boot_argn("cas-wifi-ping", &gPings, sizeof gPings);

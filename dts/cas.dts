@@ -13,6 +13,13 @@
         unixnu,adt-name = "wlan";
         status = "okay";
     };
+    // QCA6390's Bluetooth side (WifiProbe.c's stages 1-3, UART on QUP0 SE6). bluetoothd reads its line speed and address from the
+    // device tree's bluetooth node (WifiNet.cpp fills them under cas-hci=1).
+    bluetooth {
+        compatible = "qcom,qca6390-bt";
+        unixnu,adt-name = "bluetooth";
+        status = "okay";
+    };
     // The 8 GiB model: ABL reports banks 0x80000000+0x3bb00000, 0xc0000000+3 GiB and
     // 0x180000000+4 GiB. The ADT handoff takes one contiguous range; the gap at
     // 0xbbb00000 is not DRAM and stays no-map below.

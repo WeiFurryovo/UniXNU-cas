@@ -813,12 +813,18 @@ bp_browser_exit(int pid, const char *name, int rv, unsigned namespace_id, uint64
 		if (PE_parse_boot_argn("cas-gpu-clients", &value, sizeof(value)) && value == 2) {
 			mode = 2;
 		}
+		/* cas-hci=1 (the Bluetooth stack's bring-up) too, without the GPU clients' lines in the log's sticky part */
+		value = 0;
+		if (PE_parse_boot_argn("cas-hci", &value, sizeof(value)) && value == 1) {
+			mode = 2;
+		}
 	}
 	if (mode != 2 || !&cas_wifi_logf) {
 		return;
 	}
 	bp_copy_probed(key, name, 32);
-	if (!bp_has(key, "WebKit") && !bp_has(key, "Safari") && !bp_has(key, "locationd") && !bp_has(key, "lskdd")) {
+	if (!bp_has(key, "WebKit") && !bp_has(key, "Safari") && !bp_has(key, "locationd") && !bp_has(key, "lskdd") &&
+	    !bp_has(key, "bluetoothd") && !bp_has(key, "BlueTool")) {
 		return;
 	}
 	if (__atomic_fetch_add(&written, 1, __ATOMIC_RELAXED) >= 64) {
@@ -990,14 +996,17 @@ cas_exec_trace(int pid, const char *path, const char *argv, const char *argv_end
 	}
 	for (base = end; base > path && base[-1] != '/'; base--) {
 	}
-	/* With cas-gpu-clients=2 (as bp_browser_exit), each start of locationd goes to the Wi-Fi log: whether the location services run. */
-	if (end - base == 9 && !__builtin_memcmp(base, "locationd", 9)) {
+	/* With cas-gpu-clients=2 or cas-hci=1 (as bp_browser_exit), each start of locationd goes to the Wi-Fi log: whether the location
+	 * services run; bluetoothd's and BlueTool's too (whether the Bluetooth stack runs). */
+	if ((end - base == 9 && !__builtin_memcmp(base, "locationd", 9)) || (end - base == 10 && !__builtin_memcmp(base, "bluetoothd", 10)) ||
+	    (end - base == 8 && !__builtin_memcmp(base, "BlueTool", 8))) {
 		static volatile uint32_t told;
 		unsigned value = 0;
 
-		if (&cas_wifi_logf && PE_parse_boot_argn("cas-gpu-clients", &value, sizeof(value)) && value == 2 &&
+		if (&cas_wifi_logf && ((PE_parse_boot_argn("cas-gpu-clients", &value, sizeof(value)) && value == 2) ||
+		    (PE_parse_boot_argn("cas-hci", &value, sizeof(value)) && value == 1)) &&
 		    __atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 16) {
-			cas_wifi_logf(8, "exec locationd[%d] -> %d", pid, error);
+			cas_wifi_logf(8, "exec %.10s[%d] -> %d", base, pid, error);
 		}
 	}
 	if (bp_exits_mode() != 2) {

@@ -233,11 +233,19 @@ rtc_command = [str(rtc_source) if arg == str(policy_source) else str(rtc_obj) if
                for arg in policy_command]
 assert rtc_command.count(str(rtc_source)) == 1 and rtc_command.count(str(rtc_obj)) == 1
 subprocess.run(rtc_command, cwd=policy_record['directory'], check=True, timeout=120)
+# cas-hci=1 (WifiProbe.c's Bluetooth stage 3): the UART.SK kernel pipe Apple's bluetoothd opens, QcaBluetooth's transport
+# (QbtTransport.c, APSL-2.0, see QbtTransport.c.license); kernel control, Skywalk and sysctl KPIs, so BSD code as well.
+qbt_source = ROOT / 'kits/cas/QbtTransport.c'
+qbt_obj = OUT / 'QbtTransport.o'
+qbt_command = [str(qbt_source) if arg == str(policy_source) else str(qbt_obj) if arg == str(policy_obj) else arg
+               for arg in policy_command]
+assert qbt_command.count(str(qbt_source)) == 1 and qbt_command.count(str(qbt_obj)) == 1
+subprocess.run(qbt_command, cwd=policy_record['directory'], check=True, timeout=120)
 
 # The archive is force-loaded, so everything its objects import must already be in the kernel or in the archive itself. Weak
 # imports (the touch driver's umi_touch_snapshot, linked from the display archive when touch is built) may be absent.
 KERNEL = ROOT.parent / 'kernel/kernel.macho'
-objects = (obj, policy_obj, prefs_obj, rtc_obj, wifi_obj, log_obj, fw_obj, ath11k_obj, *join_objects, *module_objects)
+objects = (obj, policy_obj, prefs_obj, rtc_obj, qbt_obj, wifi_obj, log_obj, fw_obj, ath11k_obj, *join_objects, *module_objects)
 undefined = sorted({line.split()[-1] for o in objects
                     for line in subprocess.run([NM, '-m', '-u', str(o)], capture_output=True, text=True,
                                                check=True).stdout.splitlines() if line.strip() and ' weak ' not in line})
@@ -263,6 +271,7 @@ subprocess.run([AR, 'rcs', str(archive), *map(str, objects)], check=True, timeou
     'watchdog_policy_sha256': hashlib.sha256(policy_source.read_bytes()).hexdigest(),
     'ca_prefs_sha256': hashlib.sha256(prefs_source.read_bytes()).hexdigest(),
     'cas_rtc_sha256': hashlib.sha256(rtc_source.read_bytes()).hexdigest(),
+    'qbt_transport_sha256': hashlib.sha256(qbt_source.read_bytes()).hexdigest(),
     'wifi_probe_sha256': hashlib.sha256(wifi_source.read_bytes()).hexdigest(),
     'cas_log_sha256': hashlib.sha256(log_source.read_bytes()).hexdigest(),
     'qca6390_bytes': fw_bytes,
