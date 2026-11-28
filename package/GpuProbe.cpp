@@ -51,8 +51,9 @@
 //      staged AGXAccelerator's static initializer run between preModLoad and postModLoad (scripts/build-adreno650.py strips it
 //      from __mod_init_func and binds its three IOAcceleratorES imports to the 21H461 addresses it qualifies against this
 //      board's kernel), one instance attached to the platform expert and registered with MetalPluginName NativeAdrenoMetal,
-//      MetalPluginClassName NativeAdrenoMetalDevice, NativeSandboxGrantProcess (alioth's list and Safari's two: the processes whose
-//      sandbox verdict the kernel's open path replaces, patches/xnu/zzw-native-adreno-sandbox-grant.patch), NativeTurnipDebug (nocb,
+//      MetalPluginClassName NativeAdrenoMetalDevice, NativeSandboxGrantProcess (alioth's list, Safari's two, Calendar and MapKit's
+//      snapshots: the processes whose sandbox verdict the kernel's open path replaces,
+//      patches/xnu/zzw-native-adreno-sandbox-grant.patch), NativeTurnipDebug (nocb,
 //      sysmem,nocb with sheng-fb-bgra=1, cas-turnip-debug=<options> replaces it) and NativeMetalWithhold (cas-metal-withhold=,
 //      default apple-families, "none" drops the property). The plugin itself (NativeAdrenoMetal.bundle and Turnip) arrives
 //      through the boot payload's GPU addon (sheng-gpu-addon=1) and is trusted through an owner trust module; with
@@ -1513,7 +1514,9 @@ bool metal() {
         "backboardd,iconservicesagent,Preferences,CollectionsPoster,AegirPoster,KaleidoscopePoster,"
         "PhotosPosterProvider,PosterBoard,WidgetRenderer_Default,mediaserverd,SpringBoard,"
         // Safari draws through WebKit's GPU process; its web content processes stay under the sandbox.
-        "MobileSafari,com.apple.WebKit.GPU");
+        "MobileSafari,com.apple.WebKit.GPU,"
+        // Calendar and the map snapshots its widgets and events show (Vulkan(-3): the open refused).
+        "MobileCal,com.apple.MapKit.SnapshotService");
     accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
     // Turnip's options (the plugin's applyBoardTurnipDebug): the A650 has no concurrent binning, so Turnip may pick GMEM or
     // system memory per pass ("nocb" keeps the variable non-empty); sheng-fb-bgra=1 is what the plugin itself acts on.
