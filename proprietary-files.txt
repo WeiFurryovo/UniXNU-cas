@@ -17,3 +17,9 @@ vendor/firmware/a650_zap.elf sha256=a3b05d17dcb0b4a7c9320df5a087a1f54717dc1774eb
 # directory local.toml [cas] qca6390_firmware names; the first 512 KiB of amss20.bin (MHI's SBL) are embedded into the build
 # tree's build/boot-progress/CasQca6390Sbl.c only, never committed. The script refuses any other content.
 modem/image/qca6390/amss20.bin sha256=f58883ed331082bc5cda639f95029375da1a231fbfa00d994c3d3e09ed19464f
+#
+# QCA6390 Bluetooth (WifiProbe.c's stage 2, scripts/build-boot-progress.py): ROM 2.0's rampatch and NVM from this phone's
+# bluetooth partition (FAT, image/), read from the directory local.toml [cas] qca6390_bt_firmware names; .incbin into the build
+# tree's build/boot-progress/CasQca6390Fw.c only, never committed. The script refuses any other content.
+bluetooth/image/htbtfw20.tlv sha256=f91d12f083b25a7607839a83a3355ec6cbd589346853a4324f728138371436cf
+bluetooth/image/htnv20.bin sha256=7357f445b61276093820c8ec4a53e4988be286bbbc728b3e3527c5f146cfc182

@@ -49,6 +49,7 @@ extern int kernel_thread_start(void (*entry)(void *, int), void *argument, void 
 extern void thread_deallocate(void *thread);
 extern void IOSleep(unsigned milliseconds);
 extern void IODelay(unsigned microseconds);
+extern void *memcpy(void *destination, const void *source, size_t bytes);
 
 char cas_wifi_short[3][48];
 volatile uint32_t cas_wifi_state[32];
@@ -1232,16 +1233,19 @@ enum {
 static const unsigned kBtPins[6] = {16, 17, 18, 19, 21, 124};   // CTS, RTS, TX, RX, BT_EN, SW_CTRL
 static vm_offset_t bt_se, bt_g17, bt_tlmm[6];
 
-// The bytes in the RX FIFO within `ms` milliseconds, ending 20 ms after the last byte.
+static uint32_t bt_rx_total;   // every byte the RX FIFO gave, kept or not
+// The bytes in the RX FIFO within `ms` milliseconds, ending 20 ms after the last byte; with 0 only what is there now. Bytes
+// past `capacity` are read and dropped.
 static unsigned bt_read(uint8_t *buffer, unsigned capacity, unsigned ms) {
 	unsigned n = 0, quiet = 0;
-	for (unsigned t = 0; t < ms && quiet < 20; ++t) {
+	for (unsigned t = 0; quiet < 20; ++t) {
 		const uint32_t status = rd(bt_se, kGeniRxFifoStatus), words = status & 0x1ffffff;
-		if (!words) {if (n) ++quiet; IOSleep(1); continue;}
+		if (!words) {if (t >= ms) break; if (n) ++quiet; IOSleep(1); continue;}
 		quiet = 0;
 		for (uint32_t w = 0; w < words; ++w) {
 			const uint32_t word = rd(bt_se, kGeniRxFifo), last = status >> 28 & 7;
 			const unsigned bytes = w + 1 == words && status >> 31 && last ? last : 4;
+			bt_rx_total += bytes;
 			for (unsigned b = 0; b < bytes; ++b) if (n < capacity) buffer[n++] = (uint8_t)(word >> 8 * b);
 		}
 		wr(bt_se, kGeniSClear, rd(bt_se, kGeniSIrq) & (3u << 26));
@@ -1255,42 +1259,126 @@ static void bt_dump(const char *what, const uint8_t *bytes, unsigned n) {
 	hex[at] = 0;
 	cas_wifi_logf(8, "bt1: %s %u bytes%s", what, n, n ? hex : "");
 }
-// One UART_START_TX command of n bytes (n <= 64); true when the primary sequencer reports done within 100 ms.
+// One UART_START_TX command of n bytes; true when the primary sequencer reports done within 200 ms of the last word. The
+// FIFO (16 words) is filled as it drains (TX_FIFO_STATUS 27:0 counts the words in it), for at most 2 s.
 static bool bt_write(const uint8_t *bytes, unsigned n) {
 	wr(bt_se, kGeniMClear, ~0u);
 	wr(bt_se, kUartTxLen, n);
 	wr(bt_se, kGeniMCmd, 1u << 27);
+	unsigned spins = 0;
 	for (unsigned i = 0; i < n; i += 4) {
+		while ((rd(bt_se, kGeniTxFifoStatus) & 0xfffffff) >= 15 && spins < 200000) {IODelay(10); ++spins;}
 		uint32_t word = 0;
 		for (unsigned b = 0; b < 4 && i + b < n; ++b) word |= (uint32_t)bytes[i + b] << 8 * b;
 		wr(bt_se, kGeniTxFifo, word);
 	}
 	uint32_t irq = 0;
-	for (unsigned t = 0; t < 100 && !((irq = rd(bt_se, kGeniMIrq)) & 1); ++t) IOSleep(1);
+	for (unsigned t = 0; t < 200 && !((irq = rd(bt_se, kGeniMIrq)) & 1); ++t) IOSleep(1);
 	wr(bt_se, kGeniMClear, irq);
 	if (!(irq & 1))
 		cas_wifi_logf(8, "bt1: tx %u bytes not done: m_irq %x status %x tx fifo %x", n, irq, rd(bt_se, kGeniStatus),
 		    rd(bt_se, kGeniTxFifoStatus));
 	return irq & 1;
 }
-static void bt_exchange(const char *what, const uint8_t *command, unsigned n) {
+static void bt_exchange(const char *what, const uint8_t *command, unsigned n, unsigned ms) {
 	uint8_t answer[64];
 	if (!bt_write(command, n)) return;
-	bt_dump(what, answer, bt_read(answer, sizeof answer, 300));
+	bt_dump(what, answer, bt_read(answer, sizeof answer, ms));
 }
-static void bt_stage1(void *argument, int wait) {
-	(void)argument; (void)wait;
-	const vm_offset_t wrapper = ml_io_map(0x009c0000, 0x1000);
-	const uint32_t qup = wrapper ? rd(wrapper, 4) : 0, sample = qup >= 0x20050000 ? 16 : 32, div = 7372800 / (115200 * sample);
-	// gcc_qupv3_wrap0_s6_clk_src: M 384, N register ~(N - M), D register ~(2d) with d = N (clamped to [M, 2(N - M)]); CFG
-	// source 6 (GPLL0 even), divider field 1 (divide by 1), dual-edge MND mode; then CMD_UPDATE.
-	wr(bt_g17, 0x738, (rd(bt_g17, 0x738) & ~0xffffu) | 384);
-	wr(bt_g17, 0x73c, (rd(bt_g17, 0x73c) & ~0xffffu) | (~(15625u - 384) & 0xffff));
-	wr(bt_g17, 0x740, (rd(bt_g17, 0x740) & ~0xffffu) | (~15625u & 0xffff));
+
+// gcc_qupv3_wrap0_s6_clk_src from GPLL0 even (300 MHz) x m/n: M m, N register ~(n - m), D register ~(2d) with d = n
+// (clamped to [m, 2(n - m)]); CFG source 6, divider field 1 (divide by 1), dual-edge MND mode; then CMD_UPDATE. The
+// microseconds the update took (500: not taken).
+static unsigned bt_rcg(uint32_t m, uint32_t n) {
+	wr(bt_g17, 0x738, (rd(bt_g17, 0x738) & ~0xffffu) | m);
+	wr(bt_g17, 0x73c, (rd(bt_g17, 0x73c) & ~0xffffu) | (~(n - m) & 0xffff));
+	wr(bt_g17, 0x740, (rd(bt_g17, 0x740) & ~0xffffu) | (~n & 0xffff));
 	wr(bt_g17, 0x734, (rd(bt_g17, 0x734) & ~0x371fu) | 1 | 6u << 8 | 2u << 12);
 	wr(bt_g17, 0x730, rd(bt_g17, 0x730) | 1);
 	unsigned updated = 0;
 	while (rd(bt_g17, 0x730) & 1 && updated < 500) {IODelay(1); ++updated;}
+	return updated;
+}
+static uint32_t bt_sample;
+// ---- Bluetooth, stage 2: ROM 2.0's rampatch and NVM ------------------------------------------------------------------------
+// Each file goes whole (its TLV headers included) as vendor commands 0xfc00 with sub-command 0x1e (EDL_PATCH_TLV_REQ), a
+// segment of up to 243 bytes each, as btqca.c sends them. The rampatch's header names its download mode (byte 14: 1 or 3 skip
+// the vendor event); the last segment, and from then on every segment (the NVM's too), is answered: the answer is read before
+// the next segment goes. Unanswered segments only drain what the chip sent. Header: type/length, total and data size, format,
+// signature, download mode (14), product (16), ROM (18), patch version (20). Then HCI Reset and the version request again.
+extern const uint32_t cas_qca6390_bt_patch_size, cas_qca6390_bt_nvm_size;
+extern const uint8_t cas_qca6390_bt_patch[], cas_qca6390_bt_nvm[];
+static unsigned bt_mode;
+static bool bt_download(const char *what, const uint8_t *data, uint32_t size) {
+	uint8_t command[4 + 2 + 243], answer[64], first[16] = {0}, last[24] = {0};
+	unsigned segments = 0, answered = 0, first_n = 0, last_n = 0;
+	const uint32_t rx_before = bt_rx_total;
+	for (uint32_t at = 0; at < size; ++segments) {
+		const unsigned length = size - at < 243 ? size - at : 243;
+		if (at + length == size || length < 243) bt_mode = 0;
+		command[0] = 0x01; command[1] = 0x00; command[2] = 0xfc; command[3] = (uint8_t)(length + 2);
+		command[4] = 0x1e; command[5] = (uint8_t)length;
+		memcpy(command + 6, data + at, length);
+		if (!bt_write(command, 6 + length)) {
+			cas_wifi_logf(8, "bt2: %s segment %u (byte %u) not sent", what, segments, at);
+			return false;
+		}
+		at += length;
+		const bool acked = bt_mode != 1 && bt_mode != 3;
+		const unsigned n = bt_read(answer, sizeof answer, acked ? 2000 : 0);
+		if (acked) {
+			++answered;
+			if (!n) {cas_wifi_logf(8, "bt2: %s segment %u: no answer", what, segments); return false;}
+		}
+		if (n && !first_n) {first_n = n < sizeof first ? n : sizeof first; memcpy(first, answer, first_n);}
+		if (n) {last_n = n < sizeof last ? n : sizeof last; memcpy(last, answer, last_n);}
+	}
+	cas_wifi_logf(8, "bt2: %s %u bytes, %u segments (%u answered), rx %u bytes", what, size, segments, answered,
+	    bt_rx_total - rx_before);
+	bt_dump("first answer", first, first_n);
+	bt_dump("last answer", last, last_n);
+	return true;
+}
+static void bt_stage2(void) {
+	if (cas_qca6390_bt_patch_size < 16 || cas_qca6390_bt_nvm_size < 4) {cas_wifi_logf(8, "bt2: no firmware in this build"); return;}
+	const uint8_t *patch = cas_qca6390_bt_patch;
+	bt_mode = patch[14];
+	cas_wifi_logf(8, "bt2: rampatch type %u length %u mode %u product %x rom %x patch %x", patch[0],
+	    patch[1] | patch[2] << 8 | patch[3] << 16, bt_mode, patch[16] | patch[17] << 8, patch[18] | patch[19] << 8,
+	    patch[20] | patch[21] << 8);
+	if (!bt_download("rampatch", patch, cas_qca6390_bt_patch_size)) return;
+	IOSleep(10);   // btqca.c: time for the controller to get ready for the NVM
+	if (!bt_download("nvm", cas_qca6390_bt_nvm, cas_qca6390_bt_nvm_size)) return;
+	// The NVM's HCI tag (17) names the UART rate in its second byte for these chips: 0x11, 3.2 Mbaud, which the controller takes
+	// at the next HCI Reset: it reads that reset at 115200 and answers at the new rate (bt-005: one 0xff at 115200; bt-006, the
+	// host switched first: silence). The host follows: the receiver stops (cancel, then abort), the root goes to 102.4 MHz
+	// (x 128/375), the engine divides by 2 (16 times oversampling), the receiver restarts.
+	static const uint8_t reset[] = {0x01, 0x03, 0x0c, 0x00}, version[] = {0x01, 0x00, 0xfc, 0x01, 0x19};
+	bt_exchange("reset at 115200", reset, sizeof reset, 100);
+	wr(bt_se, kUartManualRfr, kRfrNotReady);
+	wr(bt_se, kGeniSCtrl, 1u << 2);
+	IOSleep(5);
+	if (rd(bt_se, kGeniStatus) & 1u << 12) {wr(bt_se, kGeniSCtrl, 1u << 1); IOSleep(5);}
+	const uint32_t stopped = rd(bt_se, kGeniStatus);
+	uint8_t junk[64];
+	const unsigned dropped = bt_read(junk, sizeof junk, 0);
+	wr(bt_se, kGeniSClear, ~0u);
+	const unsigned updated = bt_rcg(128, 375), div = 102400000 / (3200000 * bt_sample);
+	wr(bt_se, kGeniMClk, div << 4 | 1); wr(bt_se, kGeniSClk, div << 4 | 1);
+	wr(bt_se, kGeniSCmd, 1u << 27 | 1u << 7);
+	wr(bt_se, kUartManualRfr, 0);
+	cas_wifi_logf(8, "bt2: host at 3200000: stopped status %x, %u bytes dropped, rcg cfg %x after %u us, div %u", stopped,
+	    dropped, rd(bt_g17, 0x734), updated, div);
+	IOSleep(10);
+	bt_exchange("patched reset", reset, sizeof reset, 1000);
+	bt_exchange("patched version", version, sizeof version, 300);
+}
+static void bt_stage1(void *argument, int wait) {
+	(void)argument; (void)wait;
+	const vm_offset_t wrapper = ml_io_map(0x009c0000, 0x1000);
+	const uint32_t qup = wrapper ? rd(wrapper, 4) : 0, sample = bt_sample = qup >= 0x20050000 ? 16 : 32,
+	    div = 7372800 / (115200 * sample);
+	const unsigned updated = bt_rcg(384, 15625);
 	cas_wifi_logf(8, "bt1: qup %x sample %u div %u rcg cmd %x cfg %x after %u us", qup, sample, div, rd(bt_g17, 0x730),
 	    rd(bt_g17, 0x734), updated);
 	if (rd(bt_g17, 0x730) & 1) goto done;
@@ -1341,8 +1429,9 @@ static void bt_stage1(void *argument, int wait) {
 		uint8_t answer[64];
 		bt_dump("reset", answer, bt_read(answer, sizeof answer, 300));
 	}
-	if (rd(bt_se, kUartTxCfg) & 2) bt_exchange("reset (no cts)", reset, sizeof reset);
-	bt_exchange("version", version, sizeof version);
+	if (rd(bt_se, kUartTxCfg) & 2) bt_exchange("reset (no cts)", reset, sizeof reset, 300);
+	bt_exchange("version", version, sizeof version, 300);
+	if (!(rd(bt_se, kUartTxCfg) & 2)) bt_stage2();
 	cas_wifi_logf(8, "bt1: end status %x m_irq %x s_irq %x rx fifo %x", rd(bt_se, kGeniStatus), rd(bt_se, kGeniMIrq),
 	    rd(bt_se, kGeniSIrq), rd(bt_se, kGeniRxFifoStatus));
 	wr(bt_se, kUartManualRfr, kRfrNotReady);

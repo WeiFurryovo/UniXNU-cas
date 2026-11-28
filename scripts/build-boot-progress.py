@@ -121,6 +121,21 @@ for symbol, name, digest in QCA6390_FILES:
                  f'const uint32_t cas_qca6390_{symbol}_size = {len(data)};',
                  '__asm__(".section __TEXT,__const\\n.p2align 12\\n.globl _cas_qca6390_' + symbol + '\\n_cas_qca6390_' + symbol +
                  ':\\n.incbin \\"' + str(blob) + '\\"\\n.p2align 2\\n");']
+# WifiProbe.c's Bluetooth stage 2: the QCA6390's ROM 2.0 rampatch and NVM from this phone's bluetooth partition, through
+# local.toml [cas] qca6390_bt_firmware (CAS_QCA6390_BT_FIRMWARE); empty without it, and stage 2 then stops after stage 1.
+QCA6390_BT_FILES = (('bt_patch', 'htbtfw20.tlv', 'f91d12f083b25a7607839a83a3355ec6cbd589346853a4324f728138371436cf'),
+                    ('bt_nvm', 'htnv20.bin', '7357f445b61276093820c8ec4a53e4988be286bbbc728b3e3527c5f146cfc182'))
+bt_directory = local_setting('CAS_QCA6390_BT_FIRMWARE', 'qca6390_bt_firmware')
+for symbol, name, digest in QCA6390_BT_FILES:
+    data = qca6390_file(bt_directory, name, digest)
+    fw_bytes[name] = len(data)
+    blob = OUT / name
+    blob.write_bytes(data)
+    assert '"' not in str(blob) and '\\' not in str(blob)
+    fw_lines += [f'// {name}: sha256 {digest}' if data else f'// {name}: not configured',
+                 f'const uint32_t cas_qca6390_{symbol}_size = {len(data)};',
+                 '__asm__(".section __TEXT,__const\\n.p2align 2\\n.globl _cas_qca6390_' + symbol + '\\n_cas_qca6390_' + symbol +
+                 ':\\n.incbin \\"' + str(blob) + '\\"\\n.p2align 2\\n");']
 fw_source.write_text('\n'.join(fw_lines) + '\n')
 fw_obj = OUT / 'CasQca6390Fw.o'
 fw_command = [str(fw_source) if arg == str(SOURCE) else str(fw_obj) if arg == str(obj) else arg for arg in command]
