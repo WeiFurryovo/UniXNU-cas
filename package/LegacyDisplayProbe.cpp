@@ -759,6 +759,15 @@ void native_legacy_display_probe(void) {
     native_legacy_object_size=display->getMetaClass()->getClassSize();
     native_legacy_parent_match=(display->metaCast("IOMobileFramebufferLegacy") && display->metaCast("IOMobileFramebuffer") && display->metaCast("IOService"));
     native_legacy_stage=3;native_legacy_init_result=display->init();
+    if(native_legacy_init_result) {
+        // The display shows one layer (validateSwap). Without this capability QuartzCore's IOMFB display assumes several and
+        // detaches a full-screen Metal layer (Maps' map) onto a second one: loc-006, every two-layer swap rejected and never
+        // composited instead. MaxNumLayers <= 1 makes it composite. cas-fb-layers=0 leaves the property out.
+        unsigned layers=1;PE_parse_boot_argn("cas-fb-layers",&layers,sizeof(layers));
+        OSDictionary *capabilities=layers?OSDictionary::withCapacity(1):nullptr;OSNumber *count=layers?OSNumber::withNumber(layers,32):nullptr;
+        if(capabilities && count && capabilities->setObject("MaxNumLayers",count))display->setProperty("IOMFBNumLayers",capabilities);
+        OSSafeReleaseNULL(count);OSSafeReleaseNULL(capabilities);
+    }
     unsigned phase=1;PE_parse_boot_argn("offline-legacy-phase",&phase,sizeof(phase));
     if(native_legacy_init_result && (phase==2 || phase==3 || phase==4)) {
         // IOSurface matches the real IOBSD resource, published by bsd_autoconf.
