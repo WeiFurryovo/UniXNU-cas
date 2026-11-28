@@ -781,6 +781,8 @@ static void s7_serve(void) {
 	}
 }
 
+void cas_bt_snapshot(void);   // WifiProbe.c
+
 // For WifiNet.cpp.
 void cas_wifi_logf(int level, const char *format, ...) {
 	char line[160];
@@ -1016,6 +1018,10 @@ void cas_wifi_ath11k(vm_offset_t bar, vm_offset_t conf, vm_offset_t dma, uint64_
 			next_join = now + 20000;
 		}
 		if (joined && !first_frame && nw_wifi_stats.frames != join_base) {first_frame = true; s7_step(36);}
+		// WifiProbe.c: the Bluetooth side's clocks, pins and UART, read once at the first frame, while the log's first 64 lines
+		// (kept, never overwritten) still have room: a line at the first status report is long gone by the time the log is read.
+		static bool bt0;
+		if (first_frame && !bt0) {bt0 = true; cas_bt_snapshot();}
 		if (now >= next_report) {
 			next_report = now + 30000;
 			s7_logf(6, "status: stage %u err %d frames %u/%u dma %u/%u KiB fails %u msi %u/%x fsr %x stack %u depth %u",

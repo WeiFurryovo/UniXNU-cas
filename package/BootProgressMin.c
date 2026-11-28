@@ -778,7 +778,7 @@ bp_exit_record(const char *name, int rv, unsigned namespace_id, uint64_t code)
 	bp_exits[slot].code = code;
 }
 
-/* cas-necp-log=2 (cas-necp-log.patch) also writes how Safari's, WebKit's and locationd's processes exit to the Wi-Fi log
+/* cas-necp-log=2 (cas-necp-log.patch) also writes how Safari's, WebKit's, locationd's and lskdd's processes exit to the Wi-Fi log
  * (WifiAth11k.c): the wait status (a signal in its low 7 bits) and the exit reason namespace and code, which tell a
  * crash from a kill. The first 64 only. */
 extern void cas_wifi_logf(int level, const char *format, ...) __attribute__((weak_import));
@@ -818,7 +818,7 @@ bp_browser_exit(int pid, const char *name, int rv, unsigned namespace_id, uint64
 		return;
 	}
 	bp_copy_probed(key, name, 32);
-	if (!bp_has(key, "WebKit") && !bp_has(key, "Safari") && !bp_has(key, "locationd")) {
+	if (!bp_has(key, "WebKit") && !bp_has(key, "Safari") && !bp_has(key, "locationd") && !bp_has(key, "lskdd")) {
 		return;
 	}
 	if (__atomic_fetch_add(&written, 1, __ATOMIC_RELAXED) >= 64) {

@@ -1187,3 +1187,217 @@ void cas_wifi_probe(void) {
 		if (kernel_thread_start(stage2, (void *)(uintptr_t)mode, &thread) == 0) thread_deallocate(thread);
 	}
 }
+
+// ---- Bluetooth, stages 0/1a: what the boot loader left for the QCA6390's Bluetooth side, and its UART's engine ---------
+// The live FDT's bt_qca6390 node: BT_EN (qca,bt-reset-gpio) GPIO 21, SW_CTRL GPIO 124; its UART is the high-speed GENI serial
+// engine qcom,qup_uart@998000 (QUP0 SE6, SPI 607, wake on GPIO 19), pins 16-19 (CTS, RTS, TX, RX). gcc-sm8250.c: the SE6 branch
+// halts at 0x1772c, wrapper 0's m/s AHB at 0x17004/0x17008, its core/core2x at 0x23000/0x23008, all voted in 0x52008 (bits
+// 16, 6, 7, 8, 9). The serial engine is read only when all five report their clock on: an access to an unclocked engine never
+// returns. pinctrl-sm8250.c puts pins 16-21 and 124 in the north tile (16-19 qup6). Called once at the Wi-Fi's first frame
+// (cas-wifi=7).
+extern void cas_wifi_logf(int level, const char *format, ...) __attribute__((weak_import));
+static const uint32_t bt_halts[5] = {0x1772c, 0x17004, 0x17008, 0x23000, 0x23008}, bt_votes[5] = {1u << 16, 1u << 6, 1u << 7,
+    1u << 8, 1u << 9};
+// The five branches that are off, a bit each. A branch under hardware gating (HW_CTL, CBCR bit 1: the slave AHB) reads CLK_OFF
+// while idle and wakes on an access, so voted it counts as on, as clk-branch.c's halt check does (bt-002: it read 80000002
+// voted).
+static uint32_t bt_clocks_off(vm_offset_t g17, vm_offset_t g23, vm_offset_t g52) {
+	const uint32_t vote = rd(g52, 0x008);
+	uint32_t off = 0;
+	for (unsigned i = 0; i < 5; ++i) {
+		const uint32_t cbcr = rd(bt_halts[i] < 0x23000 ? g17 : g23, bt_halts[i] & 0xfff);
+		if (cbcr >> 31 && !(cbcr & 2 && vote & bt_votes[i])) off |= 1u << i;
+	}
+	return off;
+}
+// ---- Bluetooth, stage 1: the QCA6390's Bluetooth side answers HCI over SE6 at 115200 (FIFO mode, polled) -------------------
+// bt-003 found the engine's firmware already UART (FW_REVISION 0x203), in FIFO mode, idle, TX/RX FIFOs 16/32 words. Register
+// offsets and values from Linux's geni-se.h, qcom-geni-se.c, qcom_geni_serial.c, clk-rcg2.c and gcc-sm8250.c, as facts.
+// The SE6 root takes 7.3728 MHz (the frequency table's GPLL0 even x 384/15625), which divides to 115200 at 16 or 32 times
+// oversampling (16 from QUP 2.5 on). Pins 16-19 go to their qup6 function, BT_EN (GPIO 21) high for 100 ms, then an HCI Reset
+// and Qualcomm's version request (vendor command 0xfc00, sub-command 0x19), each answer logged as bytes. The engine's line
+// interrupt stays off (SE_IRQ_EN 0): the sequencers' status registers are polled. BT_EN goes low again at the end.
+enum {
+	kGeniForceDefault = 0x20, kGeniOutput = 0x24, kGeniCgc = 0x28, kGeniStatus = 0x40, kGeniMClk = 0x48, kGeniSClk = 0x4c,
+	kGeniClkSel = 0x7c, kGeniLoopback = 0x22c, kGeniByteGran = 0x254, kGeniDmaMode = 0x258, kUartTxCfg = 0x25c,
+	kUartTxPack0 = 0x260, kUartTxPack1 = 0x264, kUartTxWord = 0x268, kUartTxStop = 0x26c, kUartTxLen = 0x270,
+	kUartRxCfg = 0x280, kUartRxPack0 = 0x284, kUartRxPack1 = 0x288, kUartRxWord = 0x28c, kUartRxStale = 0x294,
+	kUartTxParity = 0x2a4, kUartRxParity = 0x2a8, kUartManualRfr = 0x2ac, kGeniMCmd = 0x600, kGeniMCtrl = 0x604, kGeniMIrq = 0x610,
+	kGeniMIrqEn = 0x614, kGeniMClear = 0x618, kGeniSCmd = 0x630, kGeniSCtrl = 0x634, kGeniSIrq = 0x640, kGeniSIrqEn = 0x644,
+	kGeniSClear = 0x648, kGeniTxFifo = 0x700, kGeniRxFifo = 0x780, kGeniTxFifoStatus = 0x800, kGeniRxFifoStatus = 0x804,
+	kGeniRxWm = 0x810, kGeniRxRfrWm = 0x814, kSeGsiEvent = 0xe18, kSeIrqEn = 0xe1c, kSeDmaGeneral = 0xe30,
+	// UART_MANUAL_RFR_EN | UART_RFR_NOT_READY: RTS held off until the receiver runs.
+	kRfrNotReady = 0x80000002,
+};
+static const unsigned kBtPins[6] = {16, 17, 18, 19, 21, 124};   // CTS, RTS, TX, RX, BT_EN, SW_CTRL
+static vm_offset_t bt_se, bt_g17, bt_tlmm[6];
+
+// The bytes in the RX FIFO within `ms` milliseconds, ending 20 ms after the last byte.
+static unsigned bt_read(uint8_t *buffer, unsigned capacity, unsigned ms) {
+	unsigned n = 0, quiet = 0;
+	for (unsigned t = 0; t < ms && quiet < 20; ++t) {
+		const uint32_t status = rd(bt_se, kGeniRxFifoStatus), words = status & 0x1ffffff;
+		if (!words) {if (n) ++quiet; IOSleep(1); continue;}
+		quiet = 0;
+		for (uint32_t w = 0; w < words; ++w) {
+			const uint32_t word = rd(bt_se, kGeniRxFifo), last = status >> 28 & 7;
+			const unsigned bytes = w + 1 == words && status >> 31 && last ? last : 4;
+			for (unsigned b = 0; b < bytes; ++b) if (n < capacity) buffer[n++] = (uint8_t)(word >> 8 * b);
+		}
+		wr(bt_se, kGeniSClear, rd(bt_se, kGeniSIrq) & (3u << 26));
+	}
+	return n;
+}
+static void bt_dump(const char *what, const uint8_t *bytes, unsigned n) {
+	char hex[3 * 24 + 1];
+	unsigned at = 0;
+	for (unsigned i = 0; i < n && i < 24; ++i) at += (unsigned)snprintf(hex + at, sizeof hex - at, " %02x", bytes[i]);
+	hex[at] = 0;
+	cas_wifi_logf(8, "bt1: %s %u bytes%s", what, n, n ? hex : "");
+}
+// One UART_START_TX command of n bytes (n <= 64); true when the primary sequencer reports done within 100 ms.
+static bool bt_write(const uint8_t *bytes, unsigned n) {
+	wr(bt_se, kGeniMClear, ~0u);
+	wr(bt_se, kUartTxLen, n);
+	wr(bt_se, kGeniMCmd, 1u << 27);
+	for (unsigned i = 0; i < n; i += 4) {
+		uint32_t word = 0;
+		for (unsigned b = 0; b < 4 && i + b < n; ++b) word |= (uint32_t)bytes[i + b] << 8 * b;
+		wr(bt_se, kGeniTxFifo, word);
+	}
+	uint32_t irq = 0;
+	for (unsigned t = 0; t < 100 && !((irq = rd(bt_se, kGeniMIrq)) & 1); ++t) IOSleep(1);
+	wr(bt_se, kGeniMClear, irq);
+	if (!(irq & 1))
+		cas_wifi_logf(8, "bt1: tx %u bytes not done: m_irq %x status %x tx fifo %x", n, irq, rd(bt_se, kGeniStatus),
+		    rd(bt_se, kGeniTxFifoStatus));
+	return irq & 1;
+}
+static void bt_exchange(const char *what, const uint8_t *command, unsigned n) {
+	uint8_t answer[64];
+	if (!bt_write(command, n)) return;
+	bt_dump(what, answer, bt_read(answer, sizeof answer, 300));
+}
+static void bt_stage1(void *argument, int wait) {
+	(void)argument; (void)wait;
+	const vm_offset_t wrapper = ml_io_map(0x009c0000, 0x1000);
+	const uint32_t qup = wrapper ? rd(wrapper, 4) : 0, sample = qup >= 0x20050000 ? 16 : 32, div = 7372800 / (115200 * sample);
+	// gcc_qupv3_wrap0_s6_clk_src: M 384, N register ~(N - M), D register ~(2d) with d = N (clamped to [M, 2(N - M)]); CFG
+	// source 6 (GPLL0 even), divider field 1 (divide by 1), dual-edge MND mode; then CMD_UPDATE.
+	wr(bt_g17, 0x738, (rd(bt_g17, 0x738) & ~0xffffu) | 384);
+	wr(bt_g17, 0x73c, (rd(bt_g17, 0x73c) & ~0xffffu) | (~(15625u - 384) & 0xffff));
+	wr(bt_g17, 0x740, (rd(bt_g17, 0x740) & ~0xffffu) | (~15625u & 0xffff));
+	wr(bt_g17, 0x734, (rd(bt_g17, 0x734) & ~0x371fu) | 1 | 6u << 8 | 2u << 12);
+	wr(bt_g17, 0x730, rd(bt_g17, 0x730) | 1);
+	unsigned updated = 0;
+	while (rd(bt_g17, 0x730) & 1 && updated < 500) {IODelay(1); ++updated;}
+	cas_wifi_logf(8, "bt1: qup %x sample %u div %u rcg cmd %x cfg %x after %u us", qup, sample, div, rd(bt_g17, 0x730),
+	    rd(bt_g17, 0x734), updated);
+	if (rd(bt_g17, 0x730) & 1) goto done;
+	// geni_se_init / FIFO mode for an 8-bit UART: four bytes a FIFO word, lowest first (geni_se_config_packing gives
+	// 0x4380e/0xc3e0e), 1 stop bit, no parity, CTS honoured, stale timeout 16 characters.
+	wr(bt_se, kSeIrqEn, 0); wr(bt_se, kSeGsiEvent, 0);
+	wr(bt_se, kGeniMIrqEn, 0); wr(bt_se, kGeniSIrqEn, 0);
+	wr(bt_se, kGeniMClear, ~0u); wr(bt_se, kGeniSClear, ~0u);
+	wr(bt_se, kGeniCgc, rd(bt_se, kGeniCgc) | 0x7f); wr(bt_se, kSeDmaGeneral, rd(bt_se, kSeDmaGeneral) | 0xf);
+	wr(bt_se, kGeniOutput, 0x7f); wr(bt_se, kGeniForceDefault, 1);
+	wr(bt_se, kGeniDmaMode, rd(bt_se, kGeniDmaMode) & ~1u);
+	wr(bt_se, kUartTxPack0, 0x4380e); wr(bt_se, kUartTxPack1, 0xc3e0e);
+	wr(bt_se, kUartRxPack0, 0x4380e); wr(bt_se, kUartRxPack1, 0xc3e0e); wr(bt_se, kGeniByteGran, 0);
+	wr(bt_se, kUartTxWord, 8); wr(bt_se, kUartRxWord, 8); wr(bt_se, kUartTxStop, 0);
+	wr(bt_se, kUartTxParity, 0); wr(bt_se, kUartRxParity, 0); wr(bt_se, kUartTxCfg, 0); wr(bt_se, kUartRxCfg, 0);
+	wr(bt_se, kGeniLoopback, 0); wr(bt_se, kUartRxStale, 160); wr(bt_se, kGeniRxWm, 1); wr(bt_se, kGeniRxRfrWm, 30);
+	wr(bt_se, kUartManualRfr, kRfrNotReady);
+	// M: command done and the common errors (bits 1-6); S: RX FIFO watermark and last, and the common errors.
+	wr(bt_se, kGeniMIrqEn, 0x7f); wr(bt_se, kGeniSIrqEn, 3u << 26 | 0x3e | 0x3e00);
+	wr(bt_se, kGeniMClk, div << 4 | 1); wr(bt_se, kGeniSClk, div << 4 | 1); wr(bt_se, kGeniClkSel, 0);
+	// TLMM CFG: pull 1:0, function 5:2, drive 8:6, output enable 9. Pins 16-19: function 1 (qup6), RX (19) pulled up.
+	for (unsigned i = 0; i < 4; ++i) {
+		const uint32_t cfg = (rd(bt_tlmm[i], 0) & ~0x23cu) | 1u << 2;
+		wr(bt_tlmm[i], 0, i == 3 ? (cfg & ~3u) | 3 : cfg);
+	}
+	// BT_EN: output high (IO bit 1), then function 0 with the output enabled and no pull.
+	wr(bt_tlmm[4], 4, 2);
+	wr(bt_tlmm[4], 0, (rd(bt_tlmm[4], 0) & ~0x23fu) | 1u << 9);
+	IOSleep(100);
+	wr(bt_se, kGeniSCmd, 1u << 27 | 1u << 7);   // UART_START_READ, UART_PARAM_RFR_OPEN
+	wr(bt_se, kUartManualRfr, 0);
+	uint8_t early[64];
+	const unsigned got = bt_read(early, sizeof early, 50);
+	cas_wifi_logf(8, "bt1: bt_en %x sw_ctrl %x status %x s_irq %x pins %x %x %x %x", rd(bt_tlmm[4], 4), rd(bt_tlmm[5], 4),
+	    rd(bt_se, kGeniStatus), rd(bt_se, kGeniSIrq), rd(bt_tlmm[0], 0), rd(bt_tlmm[1], 0), rd(bt_tlmm[2], 0), rd(bt_tlmm[3], 0));
+	bt_dump("early", early, got);
+	static const uint8_t reset[] = {0x01, 0x03, 0x0c, 0x00}, version[] = {0x01, 0x00, 0xfc, 0x01, 0x19};
+	if (!bt_write(reset, sizeof reset)) {
+		// No CTS from the chip: once more without flow control (UART_CTS_MASK), to tell a silent chip from a stuck line.
+		wr(bt_se, kGeniMCtrl, 1u << 2);   // M_GENI_CMD_CANCEL; M_GENI_CMD_ABORT if that does not finish it
+		IOSleep(10);
+		if (!(rd(bt_se, kGeniMIrq) & 1u << 4)) {wr(bt_se, kGeniMCtrl, 1u << 1); IOSleep(10);}
+		cas_wifi_logf(8, "bt1: tx cancelled: m_irq %x status %x", rd(bt_se, kGeniMIrq), rd(bt_se, kGeniStatus));
+		wr(bt_se, kGeniMClear, ~0u);
+		wr(bt_se, kUartTxCfg, 2);
+	}
+	{
+		uint8_t answer[64];
+		bt_dump("reset", answer, bt_read(answer, sizeof answer, 300));
+	}
+	if (rd(bt_se, kUartTxCfg) & 2) bt_exchange("reset (no cts)", reset, sizeof reset);
+	bt_exchange("version", version, sizeof version);
+	cas_wifi_logf(8, "bt1: end status %x m_irq %x s_irq %x rx fifo %x", rd(bt_se, kGeniStatus), rd(bt_se, kGeniMIrq),
+	    rd(bt_se, kGeniSIrq), rd(bt_se, kGeniRxFifoStatus));
+	wr(bt_se, kUartManualRfr, kRfrNotReady);
+	wr(bt_tlmm[4], 4, 0);
+done:
+	cas_wifi_logf(8, "bt1: done, bt_en low");
+}
+
+void cas_bt_snapshot(void);
+void cas_bt_snapshot(void) {
+	if (!&cas_wifi_logf) return;
+	enum {kSe = 0x00998000};
+	const vm_offset_t g17 = ml_io_map(kGcc + 0x17000, 0x1000), g23 = ml_io_map(kGcc + 0x23000, 0x1000),
+	    g52 = ml_io_map(kGcc + 0x52000, 0x1000);
+	if (!g17 || !g23 || !g52) {cas_wifi_logf(6, "bt0: gcc map failed"); return;}
+	uint32_t cbcr[5], off = bt_clocks_off(g17, g23, g52);
+	for (unsigned i = 0; i < 5; ++i) cbcr[i] = rd(bt_halts[i] < 0x23000 ? g17 : g23, bt_halts[i] & 0xfff);
+	cas_wifi_logf(6, "bt0: votes %x cbcr se6 %x mahb %x sahb %x core %x core2x %x off %x", rd(g52, 0x008),
+	    cbcr[0], cbcr[1], cbcr[2], cbcr[3], cbcr[4], off);
+	uint32_t v[12];
+	for (unsigned i = 0; i < 6; ++i) {
+		const vm_offset_t pad = ml_io_map(kTlmmNorth + kBtPins[i] * 0x1000u, 0x1000);
+		v[2 * i] = pad ? rd(pad, 0) & 0x7ff : 0xdead; v[2 * i + 1] = pad ? rd(pad, 4) & 3 : 0xdead;
+	}
+	cas_wifi_logf(6, "bt0: cfg/io 16 %x/%x 17 %x/%x 18 %x/%x 19 %x/%x 21 %x/%x 124 %x/%x",
+	    v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]);
+	cas_wifi_logf(6, "bt0: se6 rcg cmd %x cfg %x m %x n %x d %x", rd(g17, 0x730), rd(g17, 0x734), rd(g17, 0x738),
+	    rd(g17, 0x73c), rd(g17, 0x740));
+	// Stage 1a: the boot loader leaves SE6 and the wrapper's slave AHB off (bt-000). Vote what is off, read the engine once the
+	// five branches report on, and take back only the votes added here, so the clocks end as they were found.
+	uint32_t added = 0, waited = 0;
+	for (unsigned i = 0; i < 5; ++i) if (off & (1u << i)) added |= bt_votes[i];
+	if (added) {
+		wr(g52, 0x008, rd(g52, 0x008) | added);
+		for (; waited < 1000 && (off = bt_clocks_off(g17, g23, g52)); ++waited) IODelay(1);
+		cas_wifi_logf(6, "bt0: voted %x, off %x after %u us", added, off, waited);
+	}
+	const vm_offset_t se = off ? 0 : ml_io_map(kSe, 0x4000);
+	if (!se) {
+		cas_wifi_logf(6, off ? "bt0: serial engine not read (clocks off %x)" : "bt0: se map failed", off);
+		if (added) wr(g52, 0x008, rd(g52, 0x008) & ~added);
+		return;
+	}
+	// GENI: FW_REVISION 0x68 (protocol in bits 15:8, 2 = UART), STATUS 0x40, M/S clock 0x48/0x4c, clock select 0x7c,
+	// HW_PARAM_0/1 0xe24/0xe28 (FIFO depth in bits 23:16 of HW_PARAM_1), DMA mode 0x258.
+	cas_wifi_logf(6, "bt0: se fw %x status %x mclk %x sclk %x sel %x hw %x/%x dma %x", rd(se, 0x68), rd(se, 0x40),
+	    rd(se, 0x48), rd(se, 0x4c), rd(se, 0x7c), rd(se, 0xe24), rd(se, 0xe28), rd(se, 0x258));
+	// Stage 1 runs on its own thread (it sleeps) with the clocks kept on; any other state leaves them as found.
+	bool pins = true;
+	for (unsigned i = 0; i < 6; ++i) pins = pins && (bt_tlmm[i] = ml_io_map(kTlmmNorth + kBtPins[i] * 0x1000u, 0x1000));
+	void *thread = 0;
+	if ((rd(se, 0x68) >> 8 & 0xff) == 2 && !(rd(se, 0x40) & (1u | 1u << 12)) && pins) {
+		bt_se = se; bt_g17 = g17;
+		if (kernel_thread_start(bt_stage1, 0, &thread) == 0) {thread_deallocate(thread); return;}
+	}
+	cas_wifi_logf(6, "bt0: stage 1 not started");
+	if (added) wr(g52, 0x008, rd(g52, 0x008) & ~added);
+}

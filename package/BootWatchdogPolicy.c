@@ -35,7 +35,9 @@ static const char lite_jobs[]=
  // obliteration is a data-wipe daemon with nothing to do here. iconservicesagent also dies in CI::GLContext::init, but disabling it leaves
  // the icons missing (seen on hardware), so it stays enabled. coreduetd keeps one thread above 50 % of a core for the whole boot
  // (the kernel's "burning CPU" report in i480 to i556), holding a big core and the P domain at its top clock.
- "com.apple.fairplayd.A2,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd";
+ // lskdd returns -42660 from main at once when IOKit has no com_apple_driver_FairPlayIOKit, before it checks in its xpc activity, so
+ // from about 8 minutes on launchd starts it again every second (ThrottleInterval 0; bt-001: wait status 0xff595c00 each time).
+ "com.apple.fairplayd.A2,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd,com.apple.lskdd";
 // cas-keep=<label>[,<label>...]: labels of the sheng-lite list that stay enabled, "com.apple." optional; same characters and length
 // as sheng-disable-jobs. CommCenter: Settings' Privacy list asks it for the subscriptions and drops the Location Services row when
 // the call fails (PUIPrivacyController refreshLocationServicesAvailable); without a baseband its non-cellular job runs.
