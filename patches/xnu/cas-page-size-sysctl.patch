@@ -1,0 +1,22 @@
+cas: reading hw.pagesize (and hw.pagesize32) is not put to the sandbox: getpagesize() reads it, and the WebKit GPU process's
+profile denies it, so Turnip there aligned to -1 and its device failed (VK_ERROR_OUT_OF_DEVICE_MEMORY). Other names keep the check.
+
+--- a/bsd/kern/kern_newsysctl.c
++++ b/bsd/kern/kern_newsysctl.c
+@@ -1770,7 +1770,15 @@
+ 	lck_rw_done(&sysctl_geometry_lock);
+ 
+ #if CONFIG_MACF
+-	if (!from_kernel) {
++	/*
++	 * cas: reading the page size (hw.pagesize, hw.pagesize32) skips the sandbox's verdict. Libc's getpagesize() and
++	 * sysconf(_SC_PAGESIZE) read it, and answer -1 where a profile denies it (the WebKit GPU process's does): Turnip then
++	 * aligns its GPU addresses to that and fails its device with VK_ERROR_OUT_OF_DEVICE_MEMORY. Every other name and any
++	 * write keep the check.
++	 */
++	const boolean_t cas_page_size = !from_kernel && namestring != NULL && req->newptr == USER_ADDR_NULL &&
++	    (0 == strcmp(namestring, "hw.pagesize") || 0 == strcmp(namestring, "hw.pagesize32"));
++	if (!from_kernel && !cas_page_size) {
+ 		error = mac_system_check_sysctlbyname(kauth_cred_get(),
+ 		    namestring,
+ 		    name,

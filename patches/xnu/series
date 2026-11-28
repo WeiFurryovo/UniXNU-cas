@@ -3,5 +3,6 @@ cas-early-pmgr.patch
 cas-exec-trace.patch
 cas-rtc.patch
 cas-necp-log.patch
-cas-necp-log.patch
 cas-route-log.patch
+cas-gpu-mig-grant.patch
+cas-page-size-sysctl.patch

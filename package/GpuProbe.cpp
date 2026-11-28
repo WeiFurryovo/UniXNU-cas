@@ -51,8 +51,8 @@
 //      staged AGXAccelerator's static initializer run between preModLoad and postModLoad (scripts/build-adreno650.py strips it
 //      from __mod_init_func and binds its three IOAcceleratorES imports to the 21H461 addresses it qualifies against this
 //      board's kernel), one instance attached to the platform expert and registered with MetalPluginName NativeAdrenoMetal,
-//      MetalPluginClassName NativeAdrenoMetalDevice, NativeSandboxGrantProcess (alioth's list: the processes whose sandbox
-//      verdict the kernel's open path replaces, patches/xnu/zzw-native-adreno-sandbox-grant.patch), NativeTurnipDebug (nocb,
+//      MetalPluginClassName NativeAdrenoMetalDevice, NativeSandboxGrantProcess (alioth's list and Safari's two: the processes whose
+//      sandbox verdict the kernel's open path replaces, patches/xnu/zzw-native-adreno-sandbox-grant.patch), NativeTurnipDebug (nocb,
 //      sysmem,nocb with sheng-fb-bgra=1, cas-turnip-debug=<options> replaces it) and NativeMetalWithhold (cas-metal-withhold=,
 //      default apple-families, "none" drops the property). The plugin itself (NativeAdrenoMetal.bundle and Turnip) arrives
 //      through the boot payload's GPU addon (sheng-gpu-addon=1) and is trusted through an owner trust module; with
@@ -191,6 +191,7 @@ extern "C" {
 #include "A650Gmu.h"
 #include "AdrenoPM4.h"
 int snprintf(char *, size_t, const char *, ...);
+void cas_wifi_logf(int level, const char *fmt, ...) __attribute__((weak_import, format(printf, 2, 3)));   // WifiAth11k.c
 char native_gpu_short[6][48];
 volatile uint32_t native_gpu_step;
 // The firmware object generated at build time from this phone's vendor partition (scripts/build-adreno650.py); never committed.
@@ -1396,6 +1397,73 @@ void clientsPage() {
     }
     for (unsigned line = 0; line < 3; ++line) putExt(8 + line, row[line]);
 }
+// cas-gpu-clients=2: instead of the banner pages, each change of a client record (opens/refused/closes, the last refusal), a
+// failure text a process streamed and a new reader of MetalPluginName goes to the board's log (cas_wifi_logf, level 8, which
+// keeps it), the first 80 lines.
+void clientsLog() {
+    static NativeAdrenoClientRecord seen[16];
+    static NativeAdrenoClientText seenText[8];
+    static bool asked[12];
+    static unsigned written;
+    if (!&cas_wifi_logf) return;
+    for (unsigned i = 0; i < 16 && written < 80; ++i) {
+        const NativeAdrenoClientRecord c = native_adreno_client_log[i];
+        if (!c.name[0] || !memcmp(&c, &seen[i], sizeof c)) continue;
+        seen[i] = c; ++written;
+        cas_wifi_logf(8, "gpu client %.20s opens %u refused %u closes %u last refusal %x peak %u MiB", c.name, c.opens, c.refused,
+                      c.closes, c.last_refusal, c.peak_mib);
+    }
+    for (unsigned i = 0; i < 8 && written < 80; ++i) {
+        const NativeAdrenoClientText t = native_adreno_client_text[i];
+        if (!t.name[0] || !memcmp(&t, &seenText[i], sizeof t)) continue;
+        seenText[i] = t; ++written;
+        cas_wifi_logf(8, "gpu text %.20s: %.64s", t.name, t.text);
+    }
+    for (unsigned i = 0; i < 12 && written < 80; ++i) {
+        if (asked[i] || !native_adreno_metal_askers[i].name[0]) continue;
+        asked[i] = true; ++written;
+        cas_wifi_logf(8, "gpu asker %.20s", native_adreno_metal_askers[i].name);
+    }
+}
+// and, with it, each failed call a process makes on the GPU's user client: the driver's call ring (NativeAdrenoPublish.cpp, 262144
+// records of method, pid and status), allocated here, is read every heartbeat. A wait's timeout is not a failure; each process, method
+// and status is logged once, the first 24.
+struct NativeAdrenoCallRec {uint64_t entered; uint32_t us, lock_us; uint16_t method, held16; int32_t pid; uint32_t status, kib;};
+extern "C" {
+extern NativeAdrenoCallRec *native_adreno_call_ring;
+extern volatile uint32_t native_adreno_call_count;
+void proc_name(int pid, char *buf, int size);
+}
+void callsLog() {
+    constexpr uint32_t kRing = 262144, kLag = 16;
+    static uint32_t next, written;
+    static struct {int32_t pid; uint16_t method; uint32_t status;} told[24];
+    if (!&cas_wifi_logf || written >= 24) return;
+    if (!native_adreno_call_ring) {
+        auto *ring = static_cast<NativeAdrenoCallRec *>(IOMallocZero(kRing * sizeof(NativeAdrenoCallRec)));
+        if (!ring) {written = 24; cas_wifi_logf(8, "gpu calls: no ring"); return;}
+        next = native_adreno_call_count;
+        native_adreno_call_ring = ring;
+        return;
+    }
+    const uint32_t count = native_adreno_call_count;
+    if (count - next < kLag) return;
+    const uint32_t end = count - kLag;
+    if (end - next > kRing - kLag) next = end - (kRing - kLag);
+    for (; next != end && written < 24; ++next) {
+        const NativeAdrenoCallRec r = native_adreno_call_ring[next & (kRing - 1)];
+        if (!r.status || r.status == uint32_t(kIOReturnTimeout)) continue;
+        bool seen = false;
+        for (unsigned i = 0; i < written && !seen; ++i)
+            seen = told[i].pid == r.pid && told[i].method == r.method && told[i].status == r.status;
+        if (seen) continue;
+        told[written].pid = r.pid; told[written].method = r.method; told[written].status = r.status; ++written;
+        char name[24] = "?";
+        proc_name(r.pid, name, sizeof name);
+        cas_wifi_logf(8, "gpu call failed: %.20s[%d] method %u status %x kib %u", name, r.pid, r.method, r.status, r.kib);
+    }
+    next = end;
+}
 void presRow() {
     char line[48];
     snprintf(line, sizeof line, "PRES A%d/%d n%d/%d/%d o%llu d%llu c%llu f%u", native_gpu_addon_stage, native_gpu_addon_status,
@@ -1443,7 +1511,9 @@ bool metal() {
     accelerator->setProperty("MetalPluginName", "NativeAdrenoMetal");
     accelerator->setProperty("NativeSandboxGrantProcess",
         "backboardd,iconservicesagent,Preferences,CollectionsPoster,AegirPoster,KaleidoscopePoster,"
-        "PhotosPosterProvider,PosterBoard,WidgetRenderer_Default,mediaserverd,SpringBoard");
+        "PhotosPosterProvider,PosterBoard,WidgetRenderer_Default,mediaserverd,SpringBoard,"
+        // Safari draws through WebKit's GPU process; its web content processes stay under the sandbox.
+        "MobileSafari,com.apple.WebKit.GPU");
     accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
     // Turnip's options (the plugin's applyBoardTurnipDebug): the A650 has no concurrent binning, so Turnip may pick GMEM or
     // system memory per pass ("nocb" keeps the variable non-empty); sheng-fb-bgra=1 is what the plugin itself acts on.
@@ -1489,8 +1559,19 @@ bool metal() {
             if (gMetal) metalRow();
             presRow();
             static int clients = -1;
-            if (clients < 0) {unsigned v = 0; PE_parse_boot_argn("cas-gpu-clients", &v, sizeof v); clients = v == 1;}
-            if (clients && gMetal) clientsPage();
+            if (clients < 0) {unsigned v = 0; PE_parse_boot_argn("cas-gpu-clients", &v, sizeof v); clients = v <= 2 ? v : 0;}
+            if (clients == 1 && gMetal) clientsPage();
+            if (clients == 2 && gMetal) {
+                clientsLog();
+                callsLog();
+                // and each change of the GPU's timeouts, hangs and restarts (the LIVE row's t and h)
+                static uint32_t told[3];
+                if (&cas_wifi_logf && (st.timeouts != told[0] || st.hangs != told[1] || st.restarts != told[2])) {
+                    told[0] = st.timeouts; told[1] = st.hangs; told[2] = st.restarts;
+                    cas_wifi_logf(8, "gpu ring: submissions %u completed %u timeouts %u hangs %u restarts %u", st.submissions,
+                                  st.completed, st.timeouts, st.hangs, st.restarts);
+                }
+            }
         }
         IOSleep(2000);
     }

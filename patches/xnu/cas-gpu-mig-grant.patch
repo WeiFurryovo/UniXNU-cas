@@ -1,0 +1,101 @@
+cas: the GPU driver's user-client mappings (io_connect_map_memory_into_task, io_connect_unmap_memory_from_task) pass the
+sandbox's MIG filter for the processes its service grants the user client (NativeSandboxGrantProcess): the WebKit GPU process's
+profile refuses them, and Turnip cannot map a buffer without them. cas-gpu-clients=2 also logs the first 24 MIG refusals.
+
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4359,6 +4359,27 @@
+ 	return false;
+ }
+ 
++/*
++ * cas: the sandbox also filters the MIG routines a process sends to kernel objects, and the WebKit GPU process's profile leaves out the
++ * user-client memory mapping Turnip maps its buffers with (its device then fails with VK_ERROR_MEMORY_MAP_FAILED). A map or unmap
++ * (io_connect_map_memory_into_task 2863, io_connect_unmap_memory_from_task 2864) sent to a connection whose service grants the process
++ * its user client (native_sandbox_grant) is let through. Every other routine, connection and process keeps the sandbox's verdict.
++ */
++extern "C" io_object_t iokit_lookup_connect_port(ipc_port_t port);    /* iokit_rpc.c; a retained object, or NULL */
++extern "C" bool
++native_sandbox_grant_mig(ipc_port_t port, int msgh_id)
++{
++	if (msgh_id != 2863 && msgh_id != 2864) {
++		return false;
++	}
++	io_object_t object = iokit_lookup_connect_port(port);
++	IOUserClient * client = OSDynamicCast(IOUserClient, object);
++	IOService * provider = client ? client->getProvider() : NULL;
++	bool granted = provider && native_sandbox_grant(provider);
++	OSSafeReleaseNULL(object);
++	return granted;
++}
++
+ kern_return_t
+ is_io_service_open_extended(
+ 	io_object_t _service,
+--- a/osfmk/kern/ipc_kobject.c
++++ b/osfmk/kern/ipc_kobject.c
+@@ -475,6 +475,40 @@
+ 	return ipc_kmsg_alloc(sizeof(mig_reply_error_t), 0, 0, flags);
+ }
+ 
++#if CONFIG_MACF
++/* cas: IOUserClient.cpp, the GPU driver's grant of its user-client mappings past the sandbox's MIG filter. */
++extern bool native_sandbox_grant_mig(ipc_port_t port, int msgh_id);
++#if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
++#include <pexpert/pexpert.h>
++extern void cas_wifi_logf(int level, const char *format, ...) __printflike(2, 3) __attribute__((weak_import));
++extern char *proc_best_name(struct proc *p);
++#endif
++/* cas: with cas-gpu-clients=2, the first 24 MIG routines the sandbox refuses (message ID, filter index, process) go to the Wi-Fi log
++ * and the message buffer, so that a sandbox line's index can be named. */
++static void
++cas_mig_report(struct proc *p, int msgh_id, int idx)
++{
++#if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
++	static int mode = -1;
++	static uint32_t written;
++	if (mode < 0) {
++		uint32_t value = 0;
++		mode = PE_parse_boot_argn("cas-gpu-clients", &value, sizeof(value)) && value == 2;
++	}
++	if (!mode || written >= 24) {
++		return;
++	}
++	written++;
++	printf("cas-mig: refused id %d index %d to %.20s\n", msgh_id, idx, p ? proc_best_name(p) : "?");
++	if (&cas_wifi_logf) {
++		cas_wifi_logf(8, "mig refused id %d index %d to %.20s", msgh_id, idx, p ? proc_best_name(p) : "?");
++	}
++#else
++	(void)p; (void)msgh_id; (void)idx;
++#endif
++}
++#endif /* CONFIG_MACF */
++
+ /*
+  *	Routine:	ipc_kobject_server_internal
+  *	Purpose:
+@@ -486,7 +520,7 @@
+  */
+ static kern_return_t
+ ipc_kobject_server_internal(
+-	__unused ipc_port_t port,
++	ipc_port_t          port,
+ 	ipc_kmsg_t          request,
+ 	ipc_kmsg_t          *replyp)
+ {
+@@ -596,11 +630,13 @@
+ 	if (filter_mask != NULL &&
+ 	    idx != KOBJ_IDX_NOT_SET &&
+ 	    !bitstr_test(filter_mask, idx) &&
+-	    mac_task_kobj_msg_evaluate != NULL) {
++	    mac_task_kobj_msg_evaluate != NULL &&
++	    !native_sandbox_grant_mig(port, request_msgh_id)) {
+ 		/* Not in filter mask, evaluate policy. */
+ 		kern_return_t kr = mac_task_kobj_msg_evaluate(curproc,
+ 		    request_msgh_id, idx);
+ 		if (kr != KERN_SUCCESS) {
++			cas_mig_report(curproc, request_msgh_id, idx);
+ 			ipc_kobject_set_reply_error_status(reply, kr);
+ 			goto skip_kobjcall;
+ 		}
