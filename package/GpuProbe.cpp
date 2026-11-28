@@ -1515,8 +1515,8 @@ bool metal() {
         "PhotosPosterProvider,PosterBoard,WidgetRenderer_Default,mediaserverd,SpringBoard,"
         // Safari draws through WebKit's GPU process; its web content processes stay under the sandbox.
         "MobileSafari,com.apple.WebKit.GPU,"
-        // Calendar and the map snapshots its widgets and events show (Vulkan(-3): the open refused).
-        "MobileCal,com.apple.MapKit.SnapshotService");
+        // Calendar and the map snapshots its widgets and events show (Vulkan(-3): the open refused); Maps draws its map itself.
+        "MobileCal,com.apple.MapKit.SnapshotService,Maps");
     accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
     // Turnip's options (the plugin's applyBoardTurnipDebug): the A650 has no concurrent binning, so Turnip may pick GMEM or
     // system memory per pass ("nocb" keeps the variable non-empty); sheng-fb-bgra=1 is what the plugin itself acts on.

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // From UniXNU-sheng@08cde20edc3254ed6f7df8d0f5384fb887786e8f package/BootWatchdogPolicy.c; the additions are the call to
-// cas_ca_prefs_plant() (CaPrefs.c, cas-fb-8bit), cas_rtc_attach() (CasRtc.c, cas-rtc), cas_clock_floor() (cas-clock) and
+// cas_ca_prefs_plant() and cas_location_prefs_plant() (CaPrefs.c, cas-fb-8bit, cas-loc), cas_rtc_attach() (CasRtc.c, cas-rtc), cas_clock_floor() (cas-clock) and
 // cas_data_migrate() (cas-migrate), which need
 // the same moment: Data mounted, nothing running yet.
 // Explicit temporary bring-up policy for an unavailable watchdog backend.
@@ -36,9 +36,13 @@ static const char lite_jobs[]=
  // the icons missing (seen on hardware), so it stays enabled. coreduetd keeps one thread above 50 % of a core for the whole boot
  // (the kernel's "burning CPU" report in i480 to i556), holding a big core and the P domain at its top clock.
  "com.apple.fairplayd.A2,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd";
-static char policy[2048],jobs[200];
+// cas-keep=<label>[,<label>...]: labels of the sheng-lite list that stay enabled, "com.apple." optional; same characters and length
+// as sheng-disable-jobs. CommCenter: Settings' Privacy list asks it for the subscriptions and drops the Location Services row when
+// the call fails (PUIPrivacyController refreshLocationServicesAvailable); without a baseband its non-cellular job runs.
+static char policy[2048],jobs[200],keep[200];
 volatile int sheng_watchdog_policy_status=-1;
 extern void cas_ca_prefs_plant(void *process,uint64_t scratch);
+extern void cas_location_prefs_plant(void *process,uint64_t scratch);
 extern int cas_rtc_attach(void);
 
 // sheng-setup=1 or sheng-data-reset=2 (the install entry's "show Hello" choice): remove Setup's completion flags once, so this boot shows the Hello page.
@@ -58,10 +62,22 @@ static int sheng_boot_setup_reset(proc_t p,uint64_t scratch) {
  return 0;
 }
 
-// One comma-separated label at *c into the policy as a disabled key; advances *c past it.
-static int append_job(const char **cursor) {
+// True if the label c..e is one of the comma-separated labels in list, which may leave out a leading "com.apple.".
+static int listed(const char *list,const char *c,const char *e) {
+ const size_t apple=10;   // strlen("com.apple.")
+ for(const char *l=list;*l;) {
+  const char *m=l;while(*m && *m!=',')++m;
+  if(m-l==e-c && !strncmp(l,c,(size_t)(e-c)))return 1;
+  if((size_t)(e-c)==apple+(size_t)(m-l) && !strncmp(c,"com.apple.",apple) && !strncmp(l,c+apple,(size_t)(m-l)))return 1;
+  l=*m?m+1:m;
+ }
+ return 0;
+}
+
+// One comma-separated label at *c into the policy as a disabled key, unless it is in keep; advances *c past it.
+static int append_job(const char **cursor,const char *keep) {
  const char *c=*cursor,*e=c;while(*e && *e!=',')++e;
- if(e>c) {
+ if(e>c && !listed(keep,c,e)) {
   if(strlcat(policy,"<key>",sizeof(policy))>=sizeof(policy))return EINVAL;
   size_t at=strlen(policy);if(at+(size_t)(e-c)+1>=sizeof(policy))return EINVAL;
   memcpy(policy+at,c,(size_t)(e-c));policy[at+(size_t)(e-c)]=0;
@@ -110,13 +126,20 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  proc_t p=process;
  int enabled=0,error=0,fd=-1;int32_t result=0;
  cas_ca_prefs_plant(process,scratch);   // does nothing without cas-fb-8bit; its failures never stop the boot
+ cas_location_prefs_plant(process,scratch);   // the same for cas-loc
  if(!cas_rtc_attach())cas_clock_floor(); // cas-rtc (CasRtc.c) keeps the time across boots; else cas-clock is a plain floor
  cas_data_migrate(p,scratch);           // does nothing without cas-migrate
  PE_parse_boot_argn("sheng-disable-watchdogd",&enabled,sizeof(enabled));
  if(!PE_parse_boot_argn("sheng-disable-jobs",jobs,sizeof(jobs)))jobs[0]=0;jobs[sizeof(jobs)-1]=0;
  int lite=0;PE_parse_boot_argn("sheng-lite",&lite,sizeof(lite));if(lite!=1)lite=0;
+ if(!PE_parse_boot_argn("cas-keep",keep,sizeof(keep)))keep[0]=0;keep[sizeof(keep)-1]=0;
+ // cas-loc=1 turns the location services on (CaPrefs.c), which only locationd can act on: it stays enabled with it.
+ unsigned loc=0;
+ if(PE_parse_boot_argn("cas-loc",&loc,sizeof(loc)) && loc==1 && strlcat(keep,keep[0]?",locationd":"locationd",sizeof(keep))>=sizeof(keep))
+  return EINVAL;
  if(enabled!=1)enabled=0;
  for(const char *c=jobs;*c;++c)if(!((*c>='a'&&*c<='z')||(*c>='A'&&*c<='Z')||(*c>='0'&&*c<='9')||*c=='.'||*c=='-'||*c==','))return EINVAL;
+ for(const char *c=keep;*c;++c)if(!((*c>='a'&&*c<='z')||(*c>='A'&&*c<='Z')||(*c>='0'&&*c<='9')||*c=='.'||*c=='-'||*c==','))return EINVAL;
  int setup=0,reset=0;
  PE_parse_boot_argn("sheng-setup",&setup,sizeof(setup));
  PE_parse_boot_argn("sheng-data-reset",&reset,sizeof(reset));   // 2 = erase Data and show the Hello page; 1 = erase Data, Setup stays skipped
@@ -130,8 +153,8 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  if(!enabled && !jobs[0] && !lite)return 0;
  policy[0]=0;strlcat(policy,policy_head,sizeof(policy));
  if(enabled)strlcat(policy,policy_watchdogd,sizeof(policy));
- if(lite)for(const char *c=lite_jobs;*c;) {if((error=append_job(&c)))return error;}
- for(const char *c=jobs;*c;) {if((error=append_job(&c)))return error;}
+ if(lite)for(const char *c=lite_jobs;*c;) {if((error=append_job(&c,keep)))return error;}
+ for(const char *c=jobs;*c;) {if((error=append_job(&c,"")))return error;}
  strlcat(policy,policy_tail,sizeof(policy));
  const char *directory="/private/var/db/com.apple.xpc.launchd";
  const char *path="/private/var/db/com.apple.xpc.launchd/disabled.plist";

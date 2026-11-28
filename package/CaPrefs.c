@@ -27,7 +27,6 @@
 enum {kPiece=0x1f0,kLimit=32768,kMobile=501};
 static uint8_t before[kLimit],after[kLimit+128];
 volatile uint32_t cas_ca_prefs_mode,cas_ca_prefs_status[2];
-static const char key[]="CAEnableDeepFramebuffer";
 
 static void closeFile(proc_t p,int fd) {int32_t result=0;struct close_args cl={.fd=fd};(void)sys_close(p,&cl,&result);}
 static void removeFile(proc_t p,uint64_t scratch,const char *path) {
@@ -75,7 +74,7 @@ static int writeFile(proc_t p,uint64_t scratch,int fd,const uint8_t *from,size_t
  return 0;
 }
 
-static unsigned plant(proc_t p,uint64_t scratch,const char *path,const char *temporary,int value) {
+static unsigned plant(proc_t p,uint64_t scratch,const char *path,const char *temporary,const char *key,int value) {
  int fd=-1,error;int32_t result=0;
  size_t size=sizeof(ca_prefs_empty),merged=0;
  uid_t uid=kMobile;gid_t gid=kMobile;mode_t mode=0600;unsigned created=1;
@@ -94,7 +93,7 @@ static unsigned plant(proc_t p,uint64_t scratch,const char *path,const char *tem
  }
  // No file, or an empty one: start from an empty dictionary.
  if(created || !size){memcpy(before,ca_prefs_empty,sizeof(ca_prefs_empty));size=sizeof(ca_prefs_empty);}
- switch(ca_prefs_merge(before,size,key,sizeof(key)-1,value,after,sizeof(after),&merged)) {
+ switch(ca_prefs_merge(before,size,key,strlen(key),value,after,sizeof(after),&merged)) {
   case CA_PREFS_SATISFIED:return 1;
   case CA_PREFS_CHANGED:break;
   default:return 7;
@@ -121,14 +120,29 @@ static unsigned plant(proc_t p,uint64_t scratch,const char *path,const char *tem
 }
 
 void cas_ca_prefs_plant(void *process,uint64_t scratch) {
+ static const char key[]="CAEnableDeepFramebuffer";
  unsigned mode=0;
  if(!PE_parse_boot_argn("cas-fb-8bit",&mode,sizeof(mode)) || mode<1 || mode>4)return;
  const int value=(mode==2 || mode==4);
  cas_ca_prefs_status[0]=plant(process,scratch,"/private/var/mobile/Library/Preferences/com.apple.backboardd.plist",
-  "/private/var/mobile/Library/Preferences/com.apple.backboardd.plist.cas-new",value);
+  "/private/var/mobile/Library/Preferences/com.apple.backboardd.plist.cas-new",key,value);
  if(mode>=3)cas_ca_prefs_status[1]=plant(process,scratch,"/private/var/mobile/Library/Preferences/.GlobalPreferences.plist",
-  "/private/var/mobile/Library/Preferences/.GlobalPreferences.plist.cas-new",value);
+  "/private/var/mobile/Library/Preferences/.GlobalPreferences.plist.cas-new",key,value);
  cas_ca_prefs_mode=mode;
  printf("cas-fb-8bit=%u: CAEnableDeepFramebuffer=%s backboardd %x global %x\n",mode,value?"true":"false",
   cas_ca_prefs_status[0],cas_ca_prefs_status[1]);
+}
+
+// cas-loc: the location services switch. locationd reads it when it starts (and on the darwin notification
+// "com.apple.locationd/prefs") as CFPreferencesCopyValue("LocationServicesEnabledIn8.0", "com.apple.locationd", "mobile",
+// kCFPreferencesAnyHost); a missing key reads as off, and Settings has no switch to turn it on with here. 1 true, 2 false.
+// Under sheng-lite, cas-loc=1 also keeps locationd enabled (BootWatchdogPolicy.c).
+volatile uint32_t cas_location_prefs_mode,cas_location_prefs_status;
+void cas_location_prefs_plant(void *process,uint64_t scratch) {
+ unsigned mode=0;
+ if(!PE_parse_boot_argn("cas-loc",&mode,sizeof(mode)) || mode<1 || mode>2)return;
+ cas_location_prefs_status=plant(process,scratch,"/private/var/mobile/Library/Preferences/com.apple.locationd.plist",
+  "/private/var/mobile/Library/Preferences/com.apple.locationd.plist.cas-new","LocationServicesEnabledIn8.0",mode==1);
+ cas_location_prefs_mode=mode;
+ printf("cas-loc=%u: LocationServicesEnabledIn8.0=%s %x\n",mode,mode==1?"true":"false",cas_location_prefs_status);
 }

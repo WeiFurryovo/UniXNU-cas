@@ -778,7 +778,7 @@ bp_exit_record(const char *name, int rv, unsigned namespace_id, uint64_t code)
 	bp_exits[slot].code = code;
 }
 
-/* cas-necp-log=2 (cas-necp-log.patch) also writes how Safari's and WebKit's processes exit to the Wi-Fi log
+/* cas-necp-log=2 (cas-necp-log.patch) also writes how Safari's, WebKit's and locationd's processes exit to the Wi-Fi log
  * (WifiAth11k.c): the wait status (a signal in its low 7 bits) and the exit reason namespace and code, which tell a
  * crash from a kill. The first 64 only. */
 extern void cas_wifi_logf(int level, const char *format, ...) __attribute__((weak_import));
@@ -818,7 +818,7 @@ bp_browser_exit(int pid, const char *name, int rv, unsigned namespace_id, uint64
 		return;
 	}
 	bp_copy_probed(key, name, 32);
-	if (!bp_has(key, "WebKit") && !bp_has(key, "Safari")) {
+	if (!bp_has(key, "WebKit") && !bp_has(key, "Safari") && !bp_has(key, "locationd")) {
 		return;
 	}
 	if (__atomic_fetch_add(&written, 1, __ATOMIC_RELAXED) >= 64) {
@@ -983,12 +983,25 @@ cas_exec_trace(int pid, const char *path, const char *argv, const char *argv_end
 	char key[BP_TRACE_KEY + 1];
 	const char *end, *base;
 
-	if (bp_exits_mode() != 2 || path == NULL || pid <= 0) {
+	if (path == NULL || pid <= 0) {
 		return;
 	}
 	for (end = path; end - path < 1024 && *end; end++) {
 	}
 	for (base = end; base > path && base[-1] != '/'; base--) {
+	}
+	/* With cas-gpu-clients=2 (as bp_browser_exit), each start of locationd goes to the Wi-Fi log: whether the location services run. */
+	if (end - base == 9 && !__builtin_memcmp(base, "locationd", 9)) {
+		static volatile uint32_t told;
+		unsigned value = 0;
+
+		if (&cas_wifi_logf && PE_parse_boot_argn("cas-gpu-clients", &value, sizeof(value)) && value == 2 &&
+		    __atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 16) {
+			cas_wifi_logf(8, "exec locationd[%d] -> %d", pid, error);
+		}
+	}
+	if (bp_exits_mode() != 2) {
+		return;
 	}
 	/* Extensions (widgets among them) and chronod, which asks the widget extensions for their timelines: every successful exec,
 	 * by path tail, so a blank widget tells apart an extension that never started from one that did. */
@@ -1368,10 +1381,12 @@ bp_banner_thread(void *argument, int result)
 		unsigned slot, column, row = g_screen.rows - 12u;
 
 		if (!draw) {
-			/* No banner: the thread only polls the CPU frequency vote, which nothing else drives. */
+			/* No banner: the thread polls the CPU frequency vote, which nothing else drives, and starts the Wi-Fi probe
+			 * (cas-wifi), which the banner's tick otherwise starts: without cas-banner=1 there was no Wi-Fi at all. */
 			if (&sheng_cpufreq_poll) {
 				sheng_cpufreq_poll();
 			}
+			bp_banner_wifi();
 			IOSleep(500);
 			continue;
 		}
