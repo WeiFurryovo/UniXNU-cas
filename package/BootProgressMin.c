@@ -1463,6 +1463,8 @@ bp_banner_thread(void *argument, int result)
 
 /* sheng-log=1 (CasLog.c): the banner's rows and the message buffer written to the end of userdata every 2 s. */
 extern void cas_log_start(void);
+/* cas-audio=1 (CasAudio.c): the speaker amplifiers' I2C ids, read once 40 s after start. */
+extern void cas_audio_start(void);
 
 static void
 bp_banner_start(void)
@@ -1475,6 +1477,7 @@ bp_banner_start(void)
 		return;
 	}
 	cas_log_start();
+	cas_audio_start();
 	/* Eleven extension rows are painted from rows - 12, so the banner needs that many rows plus the title and log above. */
 	enabled = PE_parse_boot_argn("cas-banner", &banner, sizeof(banner)) && banner == 1 && g_screen.bound &&
 	    g_screen.rows >= 13;

@@ -68,6 +68,12 @@ log_obj = OUT / 'CasLog.o'
 log_command = [str(log_source) if arg == str(SOURCE) else str(log_obj) if arg == str(obj) else arg for arg in command]
 assert log_command.count(str(log_source)) == 1 and log_command.count(str(log_obj)) == 1
 subprocess.run(log_command, cwd=record['directory'], check=True, timeout=120)
+# cas-audio=1 (CasAudio.c): the speaker amplifiers' I2C probe, started beside the log; same flags.
+audio_source = ROOT / 'kits/cas/CasAudio.c'
+audio_obj = OUT / 'CasAudio.o'
+audio_command = [str(audio_source) if arg == str(SOURCE) else str(audio_obj) if arg == str(obj) else arg for arg in command]
+assert audio_command.count(str(audio_source)) == 1 and audio_command.count(str(audio_obj)) == 1
+subprocess.run(audio_command, cwd=record['directory'], check=True, timeout=120)
 # cas-wifi=5/6's image: the QCA6390's amss20.bin, from this phone's modem partition through local.toml [cas] qca6390_firmware.
 # Stage 5 hands PBL its first 512 KiB (MHI's SBL size) over BHI, stage 6 the whole file over BHIe; cas-wifi=7's module also
 # takes m3.bin and the board file bd_j1s.elf (cas is J1S) from the same directory. Copied into build/ and pulled in with
@@ -245,7 +251,7 @@ subprocess.run(qbt_command, cwd=policy_record['directory'], check=True, timeout=
 # The archive is force-loaded, so everything its objects import must already be in the kernel or in the archive itself. Weak
 # imports (the touch driver's umi_touch_snapshot, linked from the display archive when touch is built) may be absent.
 KERNEL = ROOT.parent / 'kernel/kernel.macho'
-objects = (obj, policy_obj, prefs_obj, rtc_obj, qbt_obj, wifi_obj, log_obj, fw_obj, ath11k_obj, *join_objects, *module_objects)
+objects = (obj, policy_obj, prefs_obj, rtc_obj, qbt_obj, wifi_obj, log_obj, audio_obj, fw_obj, ath11k_obj, *join_objects, *module_objects)
 undefined = sorted({line.split()[-1] for o in objects
                     for line in subprocess.run([NM, '-m', '-u', str(o)], capture_output=True, text=True,
                                                check=True).stdout.splitlines() if line.strip() and ' weak ' not in line})
@@ -274,6 +280,7 @@ subprocess.run([AR, 'rcs', str(archive), *map(str, objects)], check=True, timeou
     'qbt_transport_sha256': hashlib.sha256(qbt_source.read_bytes()).hexdigest(),
     'wifi_probe_sha256': hashlib.sha256(wifi_source.read_bytes()).hexdigest(),
     'cas_log_sha256': hashlib.sha256(log_source.read_bytes()).hexdigest(),
+    'cas_audio_sha256': hashlib.sha256(audio_source.read_bytes()).hexdigest(),
     'qca6390_bytes': fw_bytes,
     'wifi_ath11k_sha256': hashlib.sha256(ath11k_source.read_bytes()).hexdigest(),
     'ath11k_module_objects': len(module_objects),
