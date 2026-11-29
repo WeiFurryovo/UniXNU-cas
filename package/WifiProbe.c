@@ -52,6 +52,7 @@ extern void IOSleep(unsigned milliseconds);
 extern void IODelay(unsigned microseconds);
 extern void *memcpy(void *destination, const void *source, size_t bytes);
 extern void *memset(void *destination, int value, size_t bytes);
+extern int memcmp(const void *a, const void *b, size_t bytes);
 extern size_t strlen(const char *string);
 
 char cas_wifi_short[3][48];
@@ -1413,7 +1414,7 @@ static bool bt_stage2(void) {
 // indication, so the controller's receiver stays awake and the host need not wake it. The engine's RFR follows the RX FIFO
 // (watermark 30 words): while bluetoothd lags, the controller is held off instead of data being lost. Polled: 1 ms, 5 ms after
 // a second idle. The first commands and events are logged (bt3: lines, ">" host, "<" controller).
-struct bt_h4 {uint8_t type, header[4], payload[4]; bool body; unsigned have, need; uint32_t left, packets;};
+struct bt_h4 {uint8_t type, header[4], payload[64]; bool body; unsigned have, need; uint32_t left, packets;};
 static uint32_t bt_ibs[3], bt_unknown, bt_traced;
 static char bt_trace[112];
 static unsigned bt_trace_at;
@@ -1429,6 +1430,60 @@ static void bt_trace_add(const char *entry) {
 	if (bt_trace_at + n + 2 > sizeof bt_trace) bt_trace_flush();
 	bt_trace_at += (unsigned)snprintf(bt_trace + bt_trace_at, sizeof bt_trace - bt_trace_at, " %s", entry);
 }
+// What discovery sees (bt4: lines): each command's parameters when they differ from the last ones for that opcode, every
+// inquiry result, and each LE advertiser once (event type, address type, address, RSSI, the advertising data). The
+// addresses are the neighbours': the log stays private.
+static uint32_t bt_detailed, bt_adv_reports, bt_adv_unique, bt_inquiry_results;
+static void bt_hex(char *out, unsigned size, const uint8_t *bytes, unsigned n) {
+	unsigned at = 0;
+	out[0] = 0;
+	for (unsigned i = 0; i < n && at + 3 < size; ++i) at += (unsigned)snprintf(out + at, size - at, "%02x", bytes[i]);
+}
+static void bt_detail(const struct bt_h4 *p, bool host) {
+	const unsigned n = p->have < sizeof p->payload ? p->have : sizeof p->payload;
+	const uint8_t *b = p->payload;
+	char hex[2 * 64 + 1];
+	if (host && p->type == 1) {
+		static struct {uint16_t opcode; uint8_t n, bytes[24];} last[24];
+		const uint16_t opcode = (uint16_t)(p->header[0] | p->header[1] << 8);
+		unsigned slot = 0;
+		while (slot < 24 && last[slot].opcode && last[slot].opcode != opcode) ++slot;
+		const unsigned kept = n < 24 ? n : 24;
+		if (slot < 24 && last[slot].opcode == opcode && last[slot].n == kept && !memcmp(last[slot].bytes, b, kept)) return;
+		if (slot < 24) {last[slot].opcode = opcode; last[slot].n = (uint8_t)kept; memcpy(last[slot].bytes, b, kept);}
+		if (bt_detailed >= 500) return;
+		++bt_detailed;
+		bt_hex(hex, sizeof hex, b, n);
+		cas_wifi_logf(8, "bt4: >%04x %u %s", opcode, p->have, hex);
+		return;
+	}
+	if (host || p->type != 4) return;
+	const unsigned code = p->header[0];
+	if (code == 0x02 || code == 0x22 || code == 0x2f) {
+		++bt_inquiry_results;
+		if (bt_detailed >= 500) return;
+		++bt_detailed;
+		bt_hex(hex, sizeof hex, b, n);
+		cas_wifi_logf(8, "bt4: <e%02x %u %s", code, p->have, hex);
+		return;
+	}
+	if (code != 0x3e || n < 2 || b[0] != 0x02) return;
+	// LE Advertising Report: subevent, count, then event type, address type, address (6, lowest byte first), data length,
+	// data, RSSI. The first report only (QCA6390 sends one at a time).
+	++bt_adv_reports;
+	if (n < 11) return;
+	static uint8_t seen[48][7];
+	for (unsigned i = 0; i < bt_adv_unique && i < 48; ++i) if (!memcmp(seen[i], b + 3, 7)) return;
+	if (bt_adv_unique < 48) memcpy(seen[bt_adv_unique], b + 3, 7);
+	++bt_adv_unique;
+	if (bt_detailed >= 500) return;
+	++bt_detailed;
+	const unsigned length = b[10], data = 11 + length <= n ? length : n - 11;
+	const int rssi = 11 + length < n ? (int8_t)b[11 + length] : 0;
+	bt_hex(hex, sizeof hex, b + 11, data);
+	cas_wifi_logf(8, "bt4: adv t%u a%u %02x:%02x:%02x:%02x:%02x:%02x r%d %u %s", b[2], b[3], b[9], b[8], b[7], b[6], b[5],
+	    b[4], rssi, length, hex);
+}
 static void bt_packet(const struct bt_h4 *p, bool host) {
 	char e[24];
 	const unsigned h0 = p->header[0], h1 = p->header[1];
@@ -1440,6 +1495,7 @@ static void bt_packet(const struct bt_h4 *p, bool host) {
 	    p->have + 0);
 	else return;
 	bt_trace_add(e);
+	bt_detail(p, host);
 }
 // The first bytes of each direction as they are (bt3r: controller, bt3t: host): what the framer and the trace
 // make of them can be checked against the wire. 24 a line: the log's lines hold 128 bytes.
@@ -1571,6 +1627,8 @@ static void bt_stage3(void) {
 				    seconds, rx_bytes, tx_bytes, rx.packets, tx.packets, bt_ibs[2], bt_ibs[1], bt_ibs[0], acked, bt_unknown,
 				    refused, unsent, qbt_transport_activity[0], qbt_transport_activity[1], qbt_transport_activity[2],
 				    qbt_transport_activity[3], (uint32_t)bt_sk_kicks_tx, (uint32_t)bt_sk_kicks_rx);
+				cas_wifi_logf(8, "bt4: %us adv %u from %u, inquiry results %u, detail lines %u", seconds, bt_adv_reports,
+				    bt_adv_unique, bt_inquiry_results, bt_detailed);
 			}
 		}
 	}
