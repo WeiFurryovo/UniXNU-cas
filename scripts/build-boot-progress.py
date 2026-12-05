@@ -74,6 +74,16 @@ audio_obj = OUT / 'CasAudio.o'
 audio_command = [str(audio_source) if arg == str(SOURCE) else str(audio_obj) if arg == str(obj) else arg for arg in command]
 assert audio_command.count(str(audio_source)) == 1 and audio_command.count(str(audio_obj)) == 1
 subprocess.run(audio_command, cwd=record['directory'], check=True, timeout=120)
+# cas-adsp (AdspProbe.cpp, in the display archive): the audio DSP's protocol cores from UniXNU-sheng (kits/cas/adsp, firmware
+# images, SMEM, SMP2P, GLINK, AOSS QMP, RPMh, the IPC router and its link); plain C without kernel headers, same flags.
+adsp_objects = []
+for name in ('QcomMdt', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp', 'QcomRpmh', 'QcomQrtr', 'ShengQrtr', 'CasApr', 'CasCs35l41'):
+    adsp_source = ROOT / 'kits/cas/adsp' / (name + '.c')
+    adsp_obj = OUT / (name + '.o')
+    adsp_command = [str(adsp_source) if arg == str(SOURCE) else str(adsp_obj) if arg == str(obj) else arg for arg in command]
+    assert adsp_command.count(str(adsp_source)) == 1 and adsp_command.count(str(adsp_obj)) == 1
+    subprocess.run(adsp_command, cwd=record['directory'], check=True, timeout=120)
+    adsp_objects.append(adsp_obj)
 # cas-wifi=5/6's image: the QCA6390's amss20.bin, from this phone's modem partition through local.toml [cas] qca6390_firmware.
 # Stage 5 hands PBL its first 512 KiB (MHI's SBL size) over BHI, stage 6 the whole file over BHIe; cas-wifi=7's module also
 # takes m3.bin and the board file bd_j1s.elf (cas is J1S) from the same directory. Copied into build/ and pulled in with
@@ -247,11 +257,19 @@ qbt_command = [str(qbt_source) if arg == str(policy_source) else str(qbt_obj) if
                for arg in policy_command]
 assert qbt_command.count(str(qbt_source)) == 1 and qbt_command.count(str(qbt_obj)) == 1
 subprocess.run(qbt_command, cwd=policy_record['directory'], check=True, timeout=120)
+# cas-adsp's firmware file reader (AdspFirmware.c, from UniXNU-sheng): the VFS KPI, so BSD code as well.
+adsp_fw_source = ROOT / 'kits/cas/AdspFirmware.c'
+adsp_fw_obj = OUT / 'AdspFirmware.o'
+adsp_fw_command = [str(adsp_fw_source) if arg == str(policy_source) else str(adsp_fw_obj) if arg == str(policy_obj) else arg
+                   for arg in policy_command]
+assert adsp_fw_command.count(str(adsp_fw_source)) == 1 and adsp_fw_command.count(str(adsp_fw_obj)) == 1
+subprocess.run(adsp_fw_command, cwd=policy_record['directory'], check=True, timeout=120)
 
 # The archive is force-loaded, so everything its objects import must already be in the kernel or in the archive itself. Weak
 # imports (the touch driver's umi_touch_snapshot, linked from the display archive when touch is built) may be absent.
 KERNEL = ROOT.parent / 'kernel/kernel.macho'
-objects = (obj, policy_obj, prefs_obj, rtc_obj, qbt_obj, wifi_obj, log_obj, audio_obj, fw_obj, ath11k_obj, *join_objects, *module_objects)
+objects = (obj, policy_obj, prefs_obj, rtc_obj, qbt_obj, adsp_fw_obj, wifi_obj, log_obj, audio_obj, *adsp_objects, fw_obj, ath11k_obj,
+           *join_objects, *module_objects)
 undefined = sorted({line.split()[-1] for o in objects
                     for line in subprocess.run([NM, '-m', '-u', str(o)], capture_output=True, text=True,
                                                check=True).stdout.splitlines() if line.strip() and ' weak ' not in line})
@@ -281,6 +299,8 @@ subprocess.run([AR, 'rcs', str(archive), *map(str, objects)], check=True, timeou
     'wifi_probe_sha256': hashlib.sha256(wifi_source.read_bytes()).hexdigest(),
     'cas_log_sha256': hashlib.sha256(log_source.read_bytes()).hexdigest(),
     'cas_audio_sha256': hashlib.sha256(audio_source.read_bytes()).hexdigest(),
+    'adsp_sha256': {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                    for path in [adsp_fw_source, *sorted((ROOT / 'kits/cas/adsp').glob('*.[ch]'))]},
     'qca6390_bytes': fw_bytes,
     'wifi_ath11k_sha256': hashlib.sha256(ath11k_source.read_bytes()).hexdigest(),
     'ath11k_module_objects': len(module_objects),

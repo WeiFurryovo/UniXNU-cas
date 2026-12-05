@@ -23,3 +23,9 @@ modem/image/qca6390/amss20.bin sha256=f58883ed331082bc5cda639f95029375da1a231fbf
 # tree's build/boot-progress/CasQca6390Fw.c only, never committed. The script refuses any other content.
 bluetooth/image/htbtfw20.tlv sha256=f91d12f083b25a7607839a83a3355ec6cbd589346853a4324f728138371436cf
 bluetooth/image/htnv20.bin sha256=7357f445b61276093820c8ec4a53e4988be286bbbc728b3e3527c5f146cfc182
+#
+# The audio DSP (cas-adsp=2, package/AdspProbe.cpp): this phone's modem partition's split image (image/adsp.mdt, .b00-.b18),
+# joined by scripts/squash-mdt.py into adsp.mbn and added to the GPU addon below fw/ (UniXNU scripts/addon-add-dir.py), so the
+# kernel installs it as /private/var/ngpu/fw/adsp.mbn. Never committed; a data file, so no trust cache entry.
+modem/image/adsp.mdt sha256=e5b1fc78b8081554ee1fafd6c9a4f96f4052782dda919fb024e8dc5504dac9f2
+adsp.mbn (joined) sha256=c8eaa27adcc3c115294a39bbefade2b9be0a0df42df160e09f92f97f71002661

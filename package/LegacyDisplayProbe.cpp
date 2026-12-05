@@ -795,6 +795,14 @@ void native_legacy_display_late_probe(void) {
     // Adreno 650, stage S1 (cas-gpu=1, GpuProbe.cpp): a read-only look at the GPU's clocks, rails, SMMU and speed bin.
     extern void cas_gpu_probe(void);
     cas_gpu_probe();
+    // The audio DSP (cas-adsp=<n>, AdspProbe.cpp from UniXNU-sheng): 1 surveys SMEM, SMP2P and the AOSS mailbox; 2 starts the DSP and
+    // brings up GLINK and the IPC router. Its thread waits 45 s first.
+    extern void cas_adsp_probe(void);
+    cas_adsp_probe();
+    // Stage 1b speaker bring-up (cas-audio=2, AudioProbe.cpp): registers GLINK "apr_audio_svc" before the DSP opens it, then
+    // brings up Q6AFE/ADM/ASM and both CS35L41 amplifiers for a quiet boot tone.
+    extern void cas_audio_probe(void);
+    cas_audio_probe();
     // Then touch, as on umi: the ST FTM5 worker (touch/UmiFtsTouch.cpp, cas-fts=1) and the HID publisher that turns
     // its contacts into digitizer reports (touch/HidInputProbe.cpp, offline-hid-input=1). Both are no-ops without
     // their boot arguments.

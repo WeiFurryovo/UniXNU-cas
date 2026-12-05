@@ -39,6 +39,7 @@ extern volatile int native_hid_load_status,native_hid_matching_load_status,nativ
 }
 static uint64_t epoch;
 static unsigned stage,failure,rawCount,pointCount,resetCount,chipErrors,queueDrops,transportErrors,lastResult,lastAck;
+static unsigned badRun,badLogged;   // consecutive undecodable events; skipped ones written to the log
 static uint8_t lastRaw[8];
 static unsigned sensingRuns,sensingCompleted,sensingFailure,irqLowPolls,irqHighPolls,fifoEmpty,fifoNonempty;
 static uint64_t sensingElapsedNs,maxReadNs;
@@ -567,7 +568,12 @@ static void worker(void *,wait_result_t) {
             if(decoded==UMI_FTS_RESET){++resetCount;if(resetCount>3){record(e,decoded);stop(5);return;}scan=true;stage=5;publish();}
             if(decoded==UMI_FTS_POINT){++pointCount;if(!publish()){record(e,decoded);stop(6);return;}}
             if(decoded==UMI_FTS_FAULT){++chipErrors;record(e,decoded);stop(7);return;}
-            if(decoded==UMI_FTS_BAD){record(e,decoded);stop(8);return;}
+            // One event the decoder does not take (a contact ID past 9, an unknown kind) is skipped: stopping here cut the
+            // panel's power for the rest of the boot. Only a run of them (the FIFO read out of step) still stops the driver.
+            if(decoded==UMI_FTS_BAD){record(e,decoded);if(++badRun>=32){stop(8);return;}
+                if(badLogged<8){++badLogged;touchDebug(0,"UMI FTS skipped event %02x %02x %02x %02x %02x %02x %02x %02x\n",e[0],e[1],e[2],e[3],e[4],e[5],e[6],e[7]);}
+                continue;}
+            badRun=0;
             record(e,decoded);
             if(scan){
                 if(resetCount<3){

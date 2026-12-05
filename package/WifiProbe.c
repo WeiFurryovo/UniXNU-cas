@@ -1420,7 +1420,7 @@ static char bt_trace[112];
 static unsigned bt_trace_at;
 static void bt_trace_flush(void) {
 	if (!bt_trace_at) return;
-	cas_wifi_logf(bt_traced < 160 ? 8 : 6, "bt3:%s", bt_trace);
+	cas_wifi_logf(6, "bt3:%s", bt_trace);   // the message buffer only: the persistent slots are for cas-adsp now
 	bt_trace_at = 0;
 }
 static void bt_trace_add(const char *entry) {
@@ -1454,7 +1454,7 @@ static void bt_detail(const struct bt_h4 *p, bool host) {
 		if (bt_detailed >= 500) return;
 		++bt_detailed;
 		bt_hex(hex, sizeof hex, b, n);
-		cas_wifi_logf(8, "bt4: >%04x %u %s", opcode, p->have, hex);
+		cas_wifi_logf(6, "bt4: >%04x %u %s", opcode, p->have, hex);
 		return;
 	}
 	if (host || p->type != 4) return;
@@ -1464,7 +1464,7 @@ static void bt_detail(const struct bt_h4 *p, bool host) {
 		if (bt_detailed >= 500) return;
 		++bt_detailed;
 		bt_hex(hex, sizeof hex, b, n);
-		cas_wifi_logf(8, "bt4: <e%02x %u %s", code, p->have, hex);
+		cas_wifi_logf(6, "bt4: <e%02x %u %s", code, p->have, hex);
 		return;
 	}
 	if (code != 0x3e || n < 2 || b[0] != 0x02) return;
@@ -1481,7 +1481,7 @@ static void bt_detail(const struct bt_h4 *p, bool host) {
 	const unsigned length = b[10], data = 11 + length <= n ? length : n - 11;
 	const int rssi = 11 + length < n ? (int8_t)b[11 + length] : 0;
 	bt_hex(hex, sizeof hex, b + 11, data);
-	cas_wifi_logf(8, "bt4: adv t%u a%u %02x:%02x:%02x:%02x:%02x:%02x r%d %u %s", b[2], b[3], b[9], b[8], b[7], b[6], b[5],
+	cas_wifi_logf(6, "bt4: adv t%u a%u %02x:%02x:%02x:%02x:%02x:%02x r%d %u %s", b[2], b[3], b[9], b[8], b[7], b[6], b[5],
 	    b[4], rssi, length, hex);
 }
 static void bt_packet(const struct bt_h4 *p, bool host) {
@@ -1509,7 +1509,7 @@ static void bt_raw(const uint8_t *bytes, unsigned n, bool host) {
 		if (at[d] == 24 || total[d] == budget) {
 			char hex[3 * 24 + 1];
 			for (unsigned k = 0; k < at[d]; ++k) snprintf(hex + 3 * k, 4, " %02x", line[d][k]);
-			cas_wifi_logf(8, "bt3%c %u:%s", host ? 't' : 'r', total[d] - at[d], hex);
+			cas_wifi_logf(6, "bt3%c %u:%s", host ? 't' : 'r', total[d] - at[d], hex);
 			at[d] = 0;
 		}
 	}
@@ -1623,11 +1623,11 @@ static void bt_stage3(void) {
 			    qbt_transport_activity[3];
 			if (++seconds % 30 == 0 && sum != last_report) {
 				last_report = sum;
-				cas_wifi_logf(8, "bt3: %us rx %u tx %u pk %u/%u ibs %u/%u/%u ack %u unk %u ref %u uns %u act %u/%u/%u/%u k %u/%u",
+				cas_wifi_logf(6, "bt3: %us rx %u tx %u pk %u/%u ibs %u/%u/%u ack %u unk %u ref %u uns %u act %u/%u/%u/%u k %u/%u",
 				    seconds, rx_bytes, tx_bytes, rx.packets, tx.packets, bt_ibs[2], bt_ibs[1], bt_ibs[0], acked, bt_unknown,
 				    refused, unsent, qbt_transport_activity[0], qbt_transport_activity[1], qbt_transport_activity[2],
 				    qbt_transport_activity[3], (uint32_t)bt_sk_kicks_tx, (uint32_t)bt_sk_kicks_rx);
-				cas_wifi_logf(8, "bt4: %us adv %u from %u, inquiry results %u, detail lines %u", seconds, bt_adv_reports,
+				cas_wifi_logf(6, "bt4: %us adv %u from %u, inquiry results %u, detail lines %u", seconds, bt_adv_reports,
 				    bt_adv_unique, bt_inquiry_results, bt_detailed);
 			}
 		}
