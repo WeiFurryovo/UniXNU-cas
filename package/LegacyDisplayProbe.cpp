@@ -799,10 +799,24 @@ void native_legacy_display_late_probe(void) {
     // brings up GLINK and the IPC router. Its thread waits 45 s first.
     extern void cas_adsp_probe(void);
     cas_adsp_probe();
-    // Stage 1b speaker bring-up (cas-audio=2, AudioProbe.cpp): registers GLINK "apr_audio_svc" before the DSP opens it, then
-    // brings up Q6AFE/ADM/ASM and both CS35L41 amplifiers for a quiet boot tone.
+    // Stage 1b/2 speaker bring-up (cas-audio=2/3, AudioProbe.cpp): registers GLINK "apr_audio_svc" before the DSP opens it.
     extern void cas_audio_probe(void);
     cas_audio_probe();
+    // Battery fuel gauge & charger monitor (cas-bat=1/2, CasBattery.cpp): read-only SE15 I2C (BQ28Z610 + BQ25790) -> IOPMPowerSource.
+    {
+        static bool batStarted;
+        uint32_t batMode = 0;
+        if (!batStarted && PE_parse_boot_argn("cas-bat", &batMode, sizeof batMode) && batMode > 0u) {
+            batStarted = true;
+            extern void cas_battery_static_init(void) __asm__("__GLOBAL__sub_I_CasBattery.cpp");
+            extern void cas_battery_start_service(uint32_t mode);
+            void *batHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+            if (batHandle) {
+                cas_battery_static_init();
+                if (!OSMetaClass::postModLoad(batHandle)) cas_battery_start_service(batMode);
+            }
+        }
+    }
     // Then touch, as on umi: the ST FTM5 worker (touch/UmiFtsTouch.cpp, cas-fts=1) and the HID publisher that turns
     // its contacts into digitizer reports (touch/HidInputProbe.cpp, offline-hid-input=1). Both are no-ops without
     // their boot arguments.
