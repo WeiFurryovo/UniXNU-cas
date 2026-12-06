@@ -817,6 +817,21 @@ void native_legacy_display_late_probe(void) {
             }
         }
     }
+    // OLED panel brightness control (cas-bl=1/2, CasBacklight.cpp): DSI0 TPG FIFO DCS 0x51 -> AppleARMBacklight.
+    {
+        static bool blStarted;
+        uint32_t blMode = 0;
+        if (!blStarted && PE_parse_boot_argn("cas-bl", &blMode, sizeof blMode) && blMode > 0u) {
+            blStarted = true;
+            extern void cas_backlight_static_init(void) __asm__("__GLOBAL__sub_I_CasBacklight.cpp");
+            extern void cas_backlight_start_service(uint32_t mode);
+            void *blHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+            if (blHandle) {
+                cas_backlight_static_init();
+                if (!OSMetaClass::postModLoad(blHandle)) cas_backlight_start_service(blMode);
+            }
+        }
+    }
     // Then touch, as on umi: the ST FTM5 worker (touch/UmiFtsTouch.cpp, cas-fts=1) and the HID publisher that turns
     // its contacts into digitizer reports (touch/HidInputProbe.cpp, offline-hid-input=1). Both are no-ops without
     // their boot arguments.
