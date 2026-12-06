@@ -346,7 +346,7 @@ A650GmuStatus A650GmuSetFreq(A650GmuDevice *d, unsigned perf_index, A650GmuGxRes
     if (!d || perf_index < 1 || perf_index > d->perf_max) return A650GmuArgument;   /* cas: was > 7 */
     if (d->poisoned || d->hfi.poisoned) return A650GmuPoisoned;
     if (!d->startup.completed) return A650GmuStateMismatch;
-    const uint32_t vote[3] = {1, perf_index, A650GmuDdrVote ? 1u : 0u};
+    const uint32_t vote[3] = {1, perf_index, (A650GmuDdrVote && perf_index > 1u) ? 1u : 0u};
     uint32_t out[16]; size_t count = 0;
     r->vote_status = AdrenoHfiExchange(&d->hfi, 30, vote, 3, 1000, hfi_wait, out, 16, &count, &r->vote_error);
     r->gx_on = 1;                    /* this path does not touch GX */
@@ -363,7 +363,7 @@ A650GmuStatus A650GmuPowerGx(A650GmuDevice *d, unsigned perf_index, A650GmuGxRes
     if (!d->startup.completed) return A650GmuStateMismatch;
     A650GmuResult io = {0};
     if (core_read(d, GMU_SPTPRAC_PWR_CLK_STATUS, &r->gx_before, &io)) return A650GmuIoError;
-    const uint32_t vote[3] = {1, perf_index, A650GmuDdrVote ? 1u : 0u};
+    const uint32_t vote[3] = {1, perf_index, (A650GmuDdrVote && perf_index > 1u) ? 1u : 0u};
     uint32_t out[16]; size_t count = 0;
     r->vote_status = AdrenoHfiExchange(&d->hfi, 30, vote, 3, 1000, hfi_wait, out, 16, &count, &r->vote_error);
     if (r->vote_status != AdrenoHfiSuccess) return r->vote_status == AdrenoHfiFirmwareError ? A650GmuProtocolError : A650GmuTimeout;

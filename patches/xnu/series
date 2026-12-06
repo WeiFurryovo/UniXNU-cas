@@ -6,3 +6,5 @@ cas-necp-log.patch
 cas-route-log.patch
 cas-gpu-mig-grant.patch
 cas-page-size-sysctl.patch
+cas-cpu-idle.patch
+cas-amp.patch

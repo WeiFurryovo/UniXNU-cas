@@ -162,14 +162,13 @@
     };
 };
 
-// All eight kona cores (four Cortex-A55, four Cortex-A77); ArmCpu starts cpu1-7 by PSCI CPU_ON under sheng-smp=1.
-// No unixnu,cluster-type yet: that needs native-smp-type-clusters.patch (UniXNU-alioth), so the first SMP boot
-// keeps one homogeneous cluster.
-&cpu0 { status = "okay"; };
-&cpu1 { status = "okay"; };
-&cpu2 { status = "okay"; };
-&cpu3 { status = "okay"; };
-&cpu4 { status = "okay"; };
-&cpu5 { status = "okay"; };
-&cpu6 { status = "okay"; };
-&cpu7 { status = "okay"; };
+// All eight kona cores (four Cortex-A55 as E cluster, four Cortex-A77 as P cluster); ArmCpu starts cpu1-7 by PSCI CPU_ON
+// under sheng-smp=1 and XNU Edge schedules UI/interactive/default threads onto P cores (patches/xnu/cas-amp.patch).
+&cpu0 { status = "okay"; unixnu,cluster-type = "E"; };
+&cpu1 { status = "okay"; unixnu,cluster-type = "E"; };
+&cpu2 { status = "okay"; unixnu,cluster-type = "E"; };
+&cpu3 { status = "okay"; unixnu,cluster-type = "E"; };
+&cpu4 { status = "okay"; unixnu,cluster-type = "P"; };
+&cpu5 { status = "okay"; unixnu,cluster-type = "P"; };
+&cpu6 { status = "okay"; unixnu,cluster-type = "P"; };
+&cpu7 { status = "okay"; unixnu,cluster-type = "P"; };

@@ -273,6 +273,9 @@ extern volatile int native_gpu_addon_stage, native_gpu_addon_status, native_gpu_
 extern volatile uint64_t native_gop_gpu_offers, native_gop_gpu_completions;
 extern volatile uint64_t native_legacy_copy_n;
 extern volatile uint32_t native_legacy_gpu_fallbacks;
+// Exported for CpuFreqProbe's GPU frame floor and diagnostics; incremented on each GPU IRQ.
+volatile uint32_t cas_gpu_activity;
+extern volatile uint32_t native_touch_hid_reports __attribute__((weak_import));
 }
 
 namespace {
@@ -286,8 +289,11 @@ constexpr uint32_t kSpeedBinByte = 0x19b, kTsensStatus = 0xa0;
 // cas speed bin 0 (see the header): index 0 is the off entry, 1..6 = 305..587 MHz, RPMh corners from gpu-opp-table_v2.
 constexpr unsigned kCasGpuLevels = 7, kCasPerfMax = kCasGpuLevels - 1, kCasPerfDefault = 1, kCasBin = 0;
 constexpr uint64_t kCasGpuHz[kCasGpuLevels] = {0, 305000000, 400000000, 441600000, 490000000, 525000000, 587000000};
+constexpr uint32_t kCasGpuMHz[kCasGpuLevels] = {0, 305, 400, 442, 490, 525, 587};
 constexpr uint32_t kCasGpuRpmh[kCasGpuLevels] = {0, 64, 128, 144, 192, 224, 256};
 constexpr uint64_t kCasGpuHzLimit = 587000000;   // qcom,gpu-pwrlevels-0 qcom,gpu-pwrlevel@0
+unsigned gPerfVoted = kCasPerfDefault;
+unsigned gPauseUs = 1000;
 constexpr bool casTableSafe() {
     for (unsigned i = 1; i < kCasGpuLevels; ++i)
         if (kCasGpuHz[i] <= kCasGpuHz[i - 1] || kCasGpuHz[i] > kCasGpuHzLimit || kCasGpuRpmh[i] <= kCasGpuRpmh[i - 1]) return false;
@@ -484,8 +490,9 @@ void gmuColdStart() {
     gDevice.io = {nullptr, {A650_GMU_CORE_BYTES, A650_GMU_RSCC_BYTES, A650_GMU_PDC_BYTES}, gmuRead, gmuWrite, gmuBarrier};
     gDevice.services = {nullptr, gmuNow, gmuWait};
     gConfig = {A650_GMU_CHIP_ID, native_gpu_gmu_firmware, native_gpu_gmu_firmware_size, views[0], views[1], views[3], views[4], 100};
-    // The GMU's DDR vote for the GPU (A650Gmu.c A650GmuDdrVote): off unless cas-gpu-bw=1, as alioth's pipa-gpu-bw.
-    unsigned ddrVote = 0;
+    // The GMU's DDR vote for the GPU (A650Gmu.c A650GmuDdrVote): on by default in mode 13 (DCVS drops bw to 0 at 305 MHz idle
+    // and votes top LPDDR5 bandwidth whenever GPU scales >= 400 MHz); overridable via cas-gpu-bw=0|1.
+    unsigned ddrVote = gMode >= 13u ? 1u : 0u;
     PE_parse_boot_argn("cas-gpu-bw", &ddrVote, sizeof ddrVote);
     A650GmuDdrVote = ddrVote ? 1 : 0;
     const AdrenoHfiStartupStatus built = A650GmuBuildStartup(kCasGpuHz, kCasGpuRpmh, kCasGpuLevels, gDbFound[0].aux,
@@ -596,6 +603,7 @@ void gxOn() {
         snprintf(row, 48, "GX off %u p%u %uM v%u/%x o%u %x>%x gd%x", unsigned(status), perf, mhz, g.vote_status, g.vote_error,
                  g.oob_polls, g.gx_before, g.gx_after, gdscr);
     } else {
+        gPerfVoted = perf;
         stage(101);
         snprintf(row, 48, "GX on p%u %uM v%u o%u %x>%x gd%x", perf, mhz, g.vote_status, g.oob_polls, g.gx_before, g.gx_after, gdscr);
         const int32_t t0 = sensor(kTsens0Tm, 15), t1 = sensor(kTsens1Tm, 8);
@@ -625,12 +633,12 @@ int naPublish(void *, const volatile uint32_t *, size_t) {__asm__ volatile("dsb 
 int naAcquire(void *, volatile uint32_t *, size_t) {__asm__ volatile("dsb sy" ::: "memory"); return 0;}
 uint64_t naNow(void *) {uint64_t us = 0; gmuNow(nullptr, &us); return us;}
 // The fence waits' pause: with the GPU interrupt attached (mode 10) a waiter that may block sleeps until the next GPU interrupt or
-// 100 us, whichever is first; before that, or where it may not block, it spins 20 us.
+// cas-gpu-pause-us (default 1000 us), whichever is first; before that, or where it may not block, it spins 20 us.
 volatile bool gIrqAttached;
 volatile uint32_t gIrqCount, gIrqSeen, gIrqLast, gIrqRepeat, gIrqMasked;
 int naIdle(void *) {
     if (gIrqAttached && ml_get_interrupts_enabled() && !ml_at_interrupt_context() && get_preemption_level() == 0) {
-        assert_wait_timeout(event_t(&gIrqCount), THREAD_UNINT, 100, NSEC_PER_USEC);
+        assert_wait_timeout(event_t(&gIrqCount), THREAD_UNINT, gPauseUs, NSEC_PER_USEC);
         thread_block(THREAD_CONTINUE_NULL);
     } else {
         IODelay(20);
@@ -1049,6 +1057,7 @@ void gpuIrq(void *) {
     gIrqLast = status;
     gIrqSeen = gIrqSeen | status;
     gIrqCount = gIrqCount + 1;
+    cas_gpu_activity = cas_gpu_activity + 1;
     if (gIrqRepeat > 100000) {gw(0x38, 0); gIrqMasked = 1;}
     thread_wakeup(event_t(&gIrqCount));
 }
@@ -1543,6 +1552,185 @@ bool metal() {
 }
 #endif
 
+// GPU dynamic clock scaling (cas-gpu=13 or cas-gpu-dcvs=1, strictly clamped to cas speed bin 0: levels 1..6 = 305..587 MHz):
+// reads A650 GMU XO busy counter 0 (0x5044/0x5045 * 4 in A650GmuCore, 19.2 MHz ticks) every 16 ms, scales toward 50% busy
+// (msm_gpu_devfreq upthreshold) with 1.1x step-up margin, touch boost (cas-gpu-dcvs-boost-ms, default 1000 ms), 50 ms wake boost
+// after idle drops, 85/75 C GPU TSENS thermal guard, and HFI GX_BW_PERF_VOTE via A650GmuSetFreq (never > 587 MHz).
+uint64_t gpuBusyTicks() {
+    uint32_t hi = 0, lo = 0, hi2 = 0;
+    if (gmuRead(nullptr, A650GmuCore, 0x5045u * 4u, &hi) ||
+        gmuRead(nullptr, A650GmuCore, 0x5044u * 4u, &lo) ||
+        gmuRead(nullptr, A650GmuCore, 0x5045u * 4u, &hi2)) return 0;
+    if (hi2 != hi) (void)gmuRead(nullptr, A650GmuCore, 0x5044u * 4u, &lo);
+    return ((uint64_t)hi2 << 32) | lo;
+}
+unsigned gpuLevelFor(uint64_t mhz) {
+    unsigned l = 1;
+    while (l < kCasPerfMax && kCasGpuMHz[l] < mhz) ++l;
+    return l;
+}
+bool gpuVote(unsigned level) {
+    if (level < 1 || level > kCasPerfMax || level > gDevice.perf_max || kCasGpuHz[level] > kCasGpuHzLimit) return false;
+    A650GmuGxResult r = {};
+    return A650GmuSetFreq(&gDevice, level, &r) == A650GmuSuccess;
+}
+int32_t readSensorMapped(uintptr_t va, unsigned n) {
+    if (!va) return -1000;
+    const uint32_t v = *reinterpret_cast<volatile uint32_t *>(va + kTsensStatus + 4u * n);
+    return ((v >> 21) & 1u) ? (int32_t)(v << 20) >> 20 : -1000;
+}
+void gpuDcvsThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "cas-gpudcvs");
+    unsigned floor = 1, boostMs = 1000;
+    PE_parse_boot_argn("cas-gpu-dcvs-min", &floor, sizeof floor);
+    PE_parse_boot_argn("cas-gpu-dcvs-boost-ms", &boostMs, sizeof boostMs);
+    if (floor < 1) floor = 1;
+    if (floor > kCasPerfMax) floor = kCasPerfMax;
+
+    // Ensure GMU CX busy counter 0 is enabled (idempotent with hw_init).
+    gmuWrite(nullptr, A650GmuCore, 0x930eu * 4u, 0xff000000u);
+    uint32_t sel = 0;
+    gmuRead(nullptr, A650GmuCore, 0x5041u * 4u, &sel);
+    gmuWrite(nullptr, A650GmuCore, 0x5041u * 4u, (sel & ~0xffu) | (1u << 5));
+    gmuWrite(nullptr, A650GmuCore, 0x5040u * 4u, 1u);
+    gmuBarrier(nullptr);
+
+    IOMemoryMap *tsMap0 = nullptr, *tsMap1 = nullptr;
+    const uintptr_t ts0 = mapRange(kTsens0Tm, 0x1000, &tsMap0);
+    const uintptr_t ts1 = mapRange(kTsens1Tm, 0x1000, &tsMap1);
+
+    unsigned cur = (gPerfVoted >= 1 && gPerfVoted <= kCasPerfMax) ? gPerfVoted : 1u;
+    unsigned thermCap = kCasPerfMax;
+    native_gpu_dcvs[0] = 1;
+    native_gpu_dcvs[1] = cur;
+    uint64_t lastBusy = gpuBusyTicks(), lastT = mach_absolute_time(), idleSince = lastT;
+    uint64_t runNs = 0, winBusy = 0, winNs = 0, atLevel[kCasGpuLevels] = {};
+    unsigned down = 0, hold = 0, consecFail = 0, tick = 0;
+    uint32_t logWins = 0;
+    uint64_t boostAbs = 0, touchEnd = 0, wakeAbs = 0, wakeEnd = 0;
+    nanoseconds_to_absolutetime((uint64_t)boostMs * 1000000ull, &boostAbs);
+    nanoseconds_to_absolutetime(50000000ull, &wakeAbs);
+    uint32_t touches = &native_touch_hid_reports ? native_touch_hid_reports : 0;
+    uint32_t gpuAct = cas_gpu_activity;
+    bool idle = (cur == floor);
+    int32_t lastGpuTemp = -1000;
+
+    if (&cas_wifi_logf) {
+        cas_wifi_logf(8, "gpudcvs: start cur=%u(%uM) floor=%u(%uM) top=%u(%uM) bw=%u boost=%ums pause=%uus",
+                      cur, kCasGpuMHz[cur], floor, kCasGpuMHz[floor], kCasPerfMax, kCasGpuMHz[kCasPerfMax],
+                      A650GmuDdrVote, boostMs, gPauseUs);
+    }
+
+    for (;;) {
+        IOSleep(16);
+        const uint64_t busy = gpuBusyTicks(), t = mach_absolute_time();
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(t - lastT, &ns);
+        uint64_t busyNs = busy >= lastBusy ? (busy - lastBusy) * 625ull / 12ull : 0; // 52.083 ns per 19.2 MHz XO tick
+        if (busyNs > ns) busyNs = ns;
+        lastBusy = busy;
+        lastT = t;
+        if (!ns) continue;
+
+        if ((++tick & 31u) == 0u) {
+            const int32_t t0 = readSensorMapped(ts0, 15), t1 = readSensorMapped(ts1, 8);
+            lastGpuTemp = t0 > t1 ? t0 : t1;
+            if (lastGpuTemp >= 850 && thermCap > floor) --thermCap;
+            else if (lastGpuTemp != -1000 && lastGpuTemp <= 750 && thermCap < kCasPerfMax) ++thermCap;
+        }
+
+        winBusy += busyNs;
+        winNs += ns;
+        atLevel[cur] += ns;
+
+        const uint32_t nowAct = cas_gpu_activity;
+        const bool hadIrq = nowAct != gpuAct;
+        gpuAct = nowAct;
+        const bool active = hadIrq || busyNs >= 160000ull || gpuRead(0x806) != gpuRead(0x807); // >= 1% of 16 ms, IRQ, or ring pending
+        const uint64_t need = busyNs * kCasGpuMHz[cur] * 2ull / ns;
+        runNs = (busyNs * 100ull >= ns * 95ull) ? (runNs + ns) : 0;
+        unsigned want = cur;
+        if (busyNs * 100ull > ns * 85ull || runNs >= 50000000ull) {
+            want = kCasPerfMax;
+        } else if (gpuLevelFor(need * 11ull / 10ull) > cur) {
+            want = gpuLevelFor(need * 11ull / 10ull);
+        } else if (active) {
+            if (cur > floor && need * 10ull <= (uint64_t)kCasGpuMHz[cur - 1] * 8ull) {
+                if (++down >= 4u + hold) want = cur - 1;
+            } else {
+                down = 0;
+            }
+        } else {
+            uint64_t idleNs = 0;
+            absolutetime_to_nanoseconds(t - idleSince, &idleNs);
+            if (idleNs >= 80000000ull) want = floor;
+        }
+        if (active) idleSince = t;
+        if (!active && want == floor) idle = true;
+        if (active && idle) {
+            idle = false;
+            wakeEnd = t + wakeAbs;
+            native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
+        }
+        if (boostAbs && &native_touch_hid_reports) {
+            const uint32_t nowTouch = native_touch_hid_reports;
+            if (nowTouch != touches) {
+                touches = nowTouch;
+                if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
+                touchEnd = t + boostAbs;
+            }
+        }
+        if (t < touchEnd) {
+            want = kCasPerfMax;
+        } else if (t < wakeEnd) {
+            const unsigned wake = gpuLevelFor((uint64_t)kCasGpuMHz[cur] * 2ull > 490ull ? (uint64_t)kCasGpuMHz[cur] * 2ull : 490ull);
+            if (want < wake) want = wake;
+        }
+        if (want > thermCap) want = thermCap;
+        if (want < floor) want = floor;
+
+        if (want != cur && consecFail < 5u) {
+            if (gpuVote(want)) {
+                hold = want > cur ? 1u : 0u;
+                cur = want;
+                consecFail = 0;
+                native_gpu_dcvs[1] = cur;
+                native_gpu_dcvs[2] = native_gpu_dcvs[2] + 1;
+            } else {
+                native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1;
+                if (++consecFail == 5u && &cas_wifi_logf) {
+                    cas_wifi_logf(8, "gpudcvs: paused after 5 consecutive HFI vote failures (want=%u cur=%u)", want, cur);
+                }
+            }
+            down = 0;
+        }
+
+        if (winNs >= 10000000000ull) {
+            native_gpu_dcvs[4] = (uint32_t)(winBusy * 100ull / winNs);
+            for (unsigned l = 1; l <= kCasPerfMax; ++l) {
+                native_gpu_dcvs[4 + l] = (uint32_t)(atLevel[l] * 100ull / winNs);
+                atLevel[l] = 0;
+            }
+            winBusy = winNs = 0;
+            ++logWins;
+            if (&cas_wifi_logf && (logWins == 1u || (logWins % 3u) == 0u)) {
+                const int whole = (int)(lastGpuTemp / 10), tenth = (int)((lastGpuTemp < 0 ? -lastGpuTemp : lastGpuTemp) % 10);
+                cas_wifi_logf(8, "gpudcvs: l=%u(%uM) ch=%u fail=%u busy=%u%% d=%u/%u/%u/%u/%u/%u tb=%u wb=%u T=%d.%dC",
+                              cur, kCasGpuMHz[cur], native_gpu_dcvs[2], native_gpu_dcvs[3], native_gpu_dcvs[4],
+                              native_gpu_dcvs[5], native_gpu_dcvs[6], native_gpu_dcvs[7], native_gpu_dcvs[8],
+                              native_gpu_dcvs[9], native_gpu_dcvs[10], native_gpu_dcvs[13], native_gpu_dcvs[14], whole, tenth);
+            }
+        }
+    }
+}
+void startGpuDcvs() {
+    unsigned dcvs = gMode >= 13u ? 1u : 0u;
+    PE_parse_boot_argn("cas-gpu-dcvs", &dcvs, sizeof dcvs);
+    if (!dcvs) return;
+    thread_t thread = nullptr;
+    if (kernel_thread_start(gpuDcvsThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+}
+
 // alioth's heartbeat (:1687-1756), reduced to one 47-character row: every 2 s the GPU interrupts taken, the submissions and
 // their completed fences, timeouts, the driver's hangs and restarts (its hangcheck, every 500 ms), user clients opened and
 // closed, and the uptime in seconds, which shows the thread is alive. It never returns.
@@ -1629,12 +1817,13 @@ void gpuThread(void *, wait_result_t) {
         snprintf(line, sizeof line, "OK cp%u zap%u irq%u m %x", unsigned(cp), unsigned(zap), unsigned(irq), native_gpu_cp[8]);
         putRow(kRowOk, line);
         if (publish()) {
-            // Mode 12 (alioth's gpuThread :1824) only after the self test passed (or was skipped with cas-gpu-selftest=0).
+            // Mode 12/13 (alioth's gpuThread :1824) only after the self test passed (or was skipped with cas-gpu-selftest=0).
             if (selfTest() && gMode >= 12) {
                 gRows12 = true;
                 collapseRows();
                 presRow();
                 metal();
+                startGpuDcvs();
             }
             stage(99);
             heartbeat();   // the thread stays for the rest of the boot
@@ -1646,8 +1835,12 @@ void gpuThread(void *, wait_result_t) {
 
 extern "C" void cas_gpu_probe(void) {
     unsigned mode = 0;
-    // Mode 13 and above do not exist; neither does mode 4.
-    if (!PE_parse_boot_argn("cas-gpu", &mode, sizeof mode) || !mode || mode == 4 || mode > 12 || native_gpu_step) return;
+    // Mode 13 = mode 12 + dynamic GPU clock scaling (305..587 MHz); mode 4 does not exist.
+    if (!PE_parse_boot_argn("cas-gpu", &mode, sizeof mode) || !mode || mode == 4 || mode > 13 || native_gpu_step) return;
+    {
+        unsigned us = 0;
+        if (PE_parse_boot_argn("cas-gpu-pause-us", &us, sizeof us) && us >= 20u && us <= 100000u) gPauseUs = us;
+    }
     gMode = mode;
     native_gpu_step = 1;
     thread_t thread = nullptr;
