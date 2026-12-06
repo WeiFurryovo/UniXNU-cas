@@ -166,6 +166,31 @@ static void cas_bluetool_mount(proc_t p,uint64_t scratch) {
  if(&cas_wifi_logf)cas_wifi_logf(8,"bt: BlueTool overlay stage %d error %d",cas_bluetool_stage,error);
 }
 
+// cas-audio>=3: mount the addon's audio directory (ShengAudio.driver, scripts/build-audio-hal.py) over
+// /System/Library/Audio/Plug-Ins/HAL as a read-only union so audiomxd/mediaserverd loads the HAL plug-in.
+volatile int cas_audio_hal_stage,cas_audio_hal_status;
+static void cas_audio_hal_mount(proc_t p,uint64_t scratch) {
+ static const char source[]="/private/var/ngpu/audio",point[]="/System/Library/Audio/Plug-Ins/HAL";
+ int error=cas_bluetool_lookup(source);
+ if(!error) {
+  cas_audio_hal_stage=1;
+  struct mount_args request={.type=scratch+0xc00,.path=scratch+0xc20,.flags=MNT_RDONLY|MNT_UNION,.data=scratch+0xd00};
+  int32_t result=0;
+  if(!(error=copyout("bindfs",request.type,7)) && !(error=copyout(point,request.path,sizeof(point))) &&
+     !(error=copyout(source,request.data,sizeof(source)))) {
+   native_bindfs_boot_mount=1;
+   error=mount(p,&request,&result);
+   native_bindfs_boot_mount=0;
+  }
+ }
+ if(!error){cas_audio_hal_stage=2;error=cas_bluetool_lookup("/System/Library/Audio/Plug-Ins/HAL/BuiltinAudioPlugin.driver");}
+ if(!error){cas_audio_hal_stage=3;error=cas_bluetool_lookup("/System/Library/Audio/Plug-Ins/HAL/ShengAudio.driver/Info.plist");}
+ if(!error)cas_audio_hal_stage=4;
+ cas_audio_hal_status=error;
+ printf("cas-audio-hal: stage %d error %d\n",cas_audio_hal_stage,error);
+ if(&cas_wifi_logf)cas_wifi_logf(8,"audio: HAL overlay stage %d error %d",cas_audio_hal_stage,error);
+}
+
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  proc_t p=process;
  int enabled=0,error=0,fd=-1;int32_t result=0;
@@ -186,6 +211,8 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  if(PE_parse_boot_argn("cas-hci",&hci,sizeof(hci)) && hci==1 && strlcat(keep,keep[0]?",bluetoothd":"bluetoothd",sizeof(keep))>=sizeof(keep))
   return EINVAL;
  if(hci==1)cas_bluetool_mount(p,scratch);
+ unsigned audio_mode=0;
+ if(PE_parse_boot_argn("cas-audio",&audio_mode,sizeof(audio_mode)) && audio_mode>=3u)cas_audio_hal_mount(p,scratch);
  if(enabled!=1)enabled=0;
  for(const char *c=jobs;*c;++c)if(!((*c>='a'&&*c<='z')||(*c>='A'&&*c<='Z')||(*c>='0'&&*c<='9')||*c=='.'||*c=='-'||*c==','))return EINVAL;
  for(const char *c=keep;*c;++c)if(!((*c>='a'&&*c<='z')||(*c>='A'&&*c<='Z')||(*c>='0'&&*c<='9')||*c=='.'||*c=='-'||*c==','))return EINVAL;

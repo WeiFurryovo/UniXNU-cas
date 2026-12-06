@@ -198,6 +198,7 @@ unsigned cas_cs35l41_power_up_steps(CasCs35Step *out)
     wr(&s, 0x00002084u, 0x002f1aa0u);
     wr(&s, CS35L41_TEST_KEY_CTRL, 0x000000ccu);
     wr(&s, CS35L41_TEST_KEY_CTRL, 0x00000033u);
+    up(&s, CS35L41_PLL_CLK_CTRL, 0x00010000u, 0x00010000u); /* restore bit 16 cleared by power_down_steps */
     up(&s, CS35L41_PWR_CTRL2, 0x00000031u, 0x00000021u);    /* BST_EN = active (2 << 4), AMP_EN = 1 */
     up(&s, CS35L41_PWR_CTRL1, 0x00000001u, 0x00000001u);    /* GLOBAL_EN = 1 */
     ms(&s, 2);

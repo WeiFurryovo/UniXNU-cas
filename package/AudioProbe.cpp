@@ -11,9 +11,11 @@
 //
 // Boot arguments:
 //   cas-audio=2              run Stage 1b boot tone (cas-audio=1 remains CasAudio.c's read-only I2C ID probe)
+//   cas-audio=3              run Stage 2 CoreAudio HAL service (ShengAudio IOService + resident ADSP streaming)
+//   cas-audio=4              play Stage 1b boot tone first, then stay resident as Stage 2 CoreAudio HAL service
 //   cas-audio-tone-ms=<ms>   tone duration in ms (default 1000, clamped to 100..1500)
 //   cas-audio-atten=<dB>     digital attenuation in dB (default 20, clamped to 18..48)
-//   cas-audio-gain=<step>    CS35L41 analog gain step (default 4 = 12 dB, clamped to 0..12)
+//   cas-audio-gain=<step>    CS35L41 analog gain step (default 4 for mode 2, 6 for mode 3/4; clamped to 0..12)
 //   cas-audio-freq=<hz>      tone frequency in Hz (default 1000, clamped to 400..4000)
 //   cas-audio-no-amp=1       run ADSP/SMMU/MI2S path without powering up the amplifiers
 //   cas-audio-openloop=0|1   CS35L41 PLL_CLK_CTRL bit 16 (default 1 = stock audio_cs35l41.ko behavior)
@@ -22,6 +24,11 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOService.h>
+#include <libkern/c++/OSSharedPtr.h>
+#include <libkern/c++/OSMetaClass.h>
+#include <mach/kmod.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
@@ -31,8 +38,12 @@ extern "C" {
 #include "adsp/ShengAdsp.h"
 #include "adsp/CasApr.h"
 #include "adsp/CasCs35l41.h"
+#include "ShengAudioAbi.h"
 }
 
+extern kmod_info_t g_kernel_kmod_info;
+extern "C" void native_audio_service_static_init(void) __asm__("__GLOBAL__sub_I_ShengAudioService.cpp");
+extern "C" void sheng_audio_service_start(void);
 extern "C" void cas_wifi_logf(int level, const char *format, ...) __attribute__((weak_import));
 extern "C" ShengAdspChannel *sheng_adsp_channel(const char *, uint32_t, uint32_t, int, const ShengAdspClient *, void *)
     __attribute__((weak_import));
@@ -61,11 +72,16 @@ constexpr uint16_t kBitWidth = 16u;
 constexpr uint32_t kPeriodFrames = 480u;                                      // 10 ms at 48 kHz
 constexpr uint32_t kPeriodBytes = kPeriodFrames * kChannels * 2u;             // 1920 B
 constexpr uint32_t kSlotStride = 4096u;                                       // 4 KiB-aligned period slots
-constexpr uint32_t kSlots = 4u;
+constexpr uint32_t kSlots = 8u;                                               // 8 * 4 KiB = 32 KiB <= 64 KiB DMA buffer
+constexpr uint32_t kInFlight = 4u;                                            // 4 queued in DSP, 4 free guard slots
 constexpr uint8_t kAsmSession = 1u, kAsmStream = 1u;
 
 constexpr uint32_t kAprIntentSize = 512u, kAprIntentCount = 16u;
 constexpr uint32_t kRxRing = 16u, kRxMaxBytes = 512u;
+constexpr uint32_t kRingFrames = SHENG_AUDIO_RING_FRAMES;
+constexpr uint32_t kLeadFrames = SHENG_AUDIO_DEFAULT_LEAD_FRAMES;             // 300 ms: headroom for late CoreAudio IO cycles
+constexpr uint32_t kKeepMs = 5000u;
+constexpr int64_t kDriftLimit = 3 * (int64_t)kPeriodFrames;
 
 // 64-entry sine table (Q15: -32767..32767)
 const int16_t kSine64[64] = {
@@ -135,7 +151,32 @@ uint32_t gWriteDoneCount;
 uint32_t gWriteDoneErr;
 bool gWriteDoneLogged;
 bool gDiag; // cas-audio-diag=1
+uint32_t gAudioMode;
 uint32_t gToken = 1;
+
+// Stage 2 CoreAudio HAL shared-memory service state (cas-audio=3/4)
+struct HalService {
+    OSSharedPtr<IOBufferMemoryDescriptor> control, outRing, inRing;
+    ShengAudioControl *ctl;
+    int16_t *out, *in;
+    volatile uint32_t want;
+    volatile uint32_t serving;
+    bool running;
+    bool clkOn, afeStarted, admOpened, asmOpened, asmMapped, ampsUp;
+    uint16_t coppId;
+    uint32_t memHandle;
+    uint32_t inFlight, primeRemain, seqId;
+    uint64_t next, done, first;
+    uint64_t stopAsked, lastDoneMs;
+    int64_t baseLead, driftMin, driftMax;
+    uint32_t starts, stops, resyncs, ampPollIdx;
+} gSvc;
+
+uint64_t nowMs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000ULL;
+}
 
 void wakeAudio() {
     __atomic_fetch_add(&gEventSeq, 1, __ATOMIC_RELEASE);
@@ -670,10 +711,382 @@ void powerDownBothAmps() {
     ampRunSteps(0x42, steps, n);
 }
 
-void audioThread(void *, wait_result_t) {
-    thread_set_thread_name(current_thread(), "cas-audio-tone");
+// Fast 2-read fault-only check for one amplifier (~4 ms; alternated every 2 s mid-stream so I2C never stalls the 40 ms queue).
+bool checkOneAmpFault(const char *when, unsigned idx) {
+    const uint8_t addr = (idx & 1u) ? 0x42u : 0x40u;
+    uint32_t s1 = 0, s2 = 0;
+    if (!ampRead(addr, CS35L41_IRQ1_STATUS1, s1) || !ampRead(addr, CS35L41_IRQ1_STATUS2, s2)) {
+        say("%s: amp 0x%02x fault poll rd fail", when, addr);
+        return false;
+    }
+    if ((s1 & CS35L41_IRQ1_ERRORS) || (s2 & CS35L41_IRQ2_DC_ERR)) {
+        say("%s: amp 0x%02x FAULT irq1=%x irq2=%x", when, addr, s1, s2);
+        return false;
+    }
+    return true;
+}
 
-    uint32_t toneMs = 1000u, attenDb = 20u, gainStep = 4u, freqHz = 1000u, noAmp = 0u, openloop = 1u, dtmfMs = 0u;
+bool checkAmpsFaultOnly(const char *when) {
+    return checkOneAmpFault(when, 0u) && checkOneAmpFault(when, 1u);
+}
+
+uint64_t udiv128by64(uint64_t hi, uint64_t lo, uint64_t d) {
+    uint64_t q = 0, r = hi % d;
+    for (int i = 63; i >= 0; --i) {
+        const uint64_t carry = r >> 63;
+        r = (r << 1) | ((lo >> i) & 1u);
+        if (carry || r >= d) {
+            r -= d;
+            q |= 1ULL << i;
+        }
+    }
+    return q;
+}
+
+// ---- Stage 2 CoreAudio HAL shared-memory service (cas-audio=3/4) ----
+bool setupSharedHal() {
+    const IOOptionBits shared = static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryKernelUserShared);
+    gSvc.control = OSSharedPtr<IOBufferMemoryDescriptor>(IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, shared, 4096, 4096), OSNoRetain);
+    gSvc.outRing = OSSharedPtr<IOBufferMemoryDescriptor>(IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, shared,
+        kRingFrames * SHENG_AUDIO_OUT_CHANNELS * 2u, 4096), OSNoRetain);
+    gSvc.inRing = OSSharedPtr<IOBufferMemoryDescriptor>(IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, shared,
+        kRingFrames * SHENG_AUDIO_IN_CHANNELS * 2u, 4096), OSNoRetain);
+    if (!gSvc.control || !gSvc.outRing || !gSvc.inRing) {say("hal shared mem alloc fail"); return false;}
+    gSvc.ctl = static_cast<ShengAudioControl *>(gSvc.control->getBytesNoCopy());
+    gSvc.out = static_cast<int16_t *>(gSvc.outRing->getBytesNoCopy());
+    gSvc.in = static_cast<int16_t *>(gSvc.inRing->getBytesNoCopy());
+    memset(gSvc.ctl, 0, 4096);
+    memset(gSvc.out, 0, kRingFrames * SHENG_AUDIO_OUT_CHANNELS * 2u);
+    memset(gSvc.in, 0, kRingFrames * SHENG_AUDIO_IN_CHANNELS * 2u);
+    mach_timebase_info_data_t tb;
+    clock_timebase_info(&tb);
+    ShengAudioControl *c = gSvc.ctl;
+    c->rate = kSampleRate;
+    c->out_channels = SHENG_AUDIO_OUT_CHANNELS;
+    c->in_channels = SHENG_AUDIO_IN_CHANNELS;
+    c->period_frames = kPeriodFrames;
+    c->ring_frames = kRingFrames;
+    c->lead_frames = kLeadFrames;
+    const uint64_t num = 1000000000ULL * tb.denom;
+    c->ticks_per_frame_q32 = udiv128by64(num >> 32, num << 32, (uint64_t)kSampleRate * tb.numer);
+    c->out_anchor_host = mach_absolute_time();
+    c->in_anchor_host = c->out_anchor_host;
+    c->version = SHENG_AUDIO_VERSION;
+    __atomic_store_n(&c->magic, SHENG_AUDIO_MAGIC, __ATOMIC_RELEASE);
+    return true;
+}
+
+bool publishHalService() {
+    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!handle) {say("hal preModLoad fail"); return false;}
+    native_audio_service_static_init();
+    if (OSMetaClass::postModLoad(handle)) {say("hal postModLoad fail"); return false;}
+    sheng_audio_service_start();
+    return true;
+}
+
+uint64_t framesNow() {
+    const uint64_t now = mach_absolute_time(), anchor = gSvc.ctl->out_anchor_host;
+    if (now <= anchor) return 0;
+    const uint64_t dt = now - anchor;
+    return udiv128by64(dt >> 32, dt << 32, gSvc.ctl->ticks_per_frame_q32);
+}
+
+void syncPlayback() {
+    const uint64_t now = framesNow(), played = gSvc.done - gSvc.first;
+    const int64_t lead = (int64_t)(gSvc.next * kPeriodFrames) - (int64_t)now;
+    if (played < 2u * kInFlight) return;
+    if (played == 2u * kInFlight) {
+        gSvc.baseLead = lead;
+        const int64_t want = lead + 2 * (int64_t)kPeriodFrames;
+        gSvc.ctl->lead_frames = (uint32_t)(want < (int64_t)kLeadFrames ? kLeadFrames : want > 24000 ? 24000 : want);
+        return;
+    }
+    const int64_t drift = lead - gSvc.baseLead;
+    if (drift < gSvc.driftMin) gSvc.driftMin = drift;
+    if (drift > gSvc.driftMax) gSvc.driftMax = drift;
+    if (drift > kDriftLimit || drift < -kDriftLimit) {
+        gSvc.next = (uint64_t)((int64_t)now + gSvc.baseLead + (int64_t)(kPeriodFrames / 2u)) / kPeriodFrames;
+        gSvc.resyncs++;
+    }
+}
+
+bool submitRingPeriod(const Window &dmaW, uint64_t periodNum) {
+    const uint32_t s = gSvc.seqId % kSlots;
+    const uint32_t off = s * kSlotStride;
+    int16_t *dst = reinterpret_cast<int16_t *>(const_cast<uint8_t *>(dmaW.va + off));
+    const uint64_t written = __atomic_load_n(&gSvc.ctl->out_written, __ATOMIC_ACQUIRE);
+    const uint64_t writtenHost = __atomic_load_n(&gSvc.ctl->out_written_host, __ATOMIC_ACQUIRE);
+    const uint32_t at = (uint32_t)((periodNum * kPeriodFrames) % kRingFrames);
+    const uint32_t head = kRingFrames - at < kPeriodFrames ? kRingFrames - at : kPeriodFrames;
+    memcpy(dst, gSvc.out + at * kChannels, head * kChannels * 2u);
+    if (head < kPeriodFrames) memcpy(dst + head * kChannels, gSvc.out, (kPeriodFrames - head) * kChannels * 2u);
+    memset(gSvc.out + at * kChannels, 0, head * kChannels * 2u);
+    if (head < kPeriodFrames) memset(gSvc.out, 0, (kPeriodFrames - head) * kChannels * 2u);
+    __atomic_store_n(&gSvc.ctl->out_consumed, (periodNum + 1u) * kPeriodFrames, __ATOMIC_RELEASE);
+    cacheClean(dst, kPeriodBytes);
+
+    uint64_t recent = 0;
+    nanoseconds_to_absolutetime(100000000ULL, &recent);
+    const bool active = (__atomic_load_n(&gSvc.want, __ATOMIC_ACQUIRE) & ShengAudioOutputRunning) != 0;
+    if (active && mach_absolute_time() - writtenHost < recent && written < (periodNum + 1u) * kPeriodFrames) {
+        gSvc.ctl->out_late = gSvc.ctl->out_late + 1u;
+    } else if (active && written >= (periodNum + 1u) * kPeriodFrames) {
+        uint32_t run = 0, longest = 0, loud = 0;
+        for (uint32_t i = 0; i < kPeriodFrames; ++i) {
+            const bool quiet = dst[2 * i] == 0 && dst[2 * i + 1] == 0;
+            run = quiet ? run + 1u : 0u;
+            if (run > longest) longest = run;
+            if (!quiet) loud++;
+        }
+        if (longest >= 64u && loud) gSvc.ctl->out_holes = gSvc.ctl->out_holes + 1u;
+    }
+
+    uint8_t pkt[64];
+    const uint32_t len = cas_apr_asm_write(pkt, sizeof pkt, (s << 16) | 0x02000000u, kAsmSession, kAsmStream,
+                                           (uint32_t)(kDmaBufPa + off), kDmaBufMsw, gSvc.memHandle, kPeriodBytes, gSvc.seqId);
+    if (!sendApr(pkt, len)) return false;
+    gSvc.seqId++;
+    gSvc.inFlight++;
+    return true;
+}
+
+void stopDspOutput(const char *reason) {
+    uint8_t pkt[256];
+    const uint64_t playedFrames = gSvc.running ? gSvc.ctl->out_frames : 0;
+    gSvc.running = false;
+    if (gSvc.ampsUp) {
+        powerDownBothAmps();
+        gSvc.ampsUp = false;
+    }
+    if (gSvc.asmOpened) {
+        const uint32_t len = cas_apr_asm_close(pkt, sizeof pkt, gToken++, kAsmSession, kAsmStream);
+        sendBasicCmd("hal-asm-close", pkt, len, CAS_ASM_STREAM_CMD_CLOSE, 1000u);
+        gSvc.asmOpened = false;
+    }
+    if (gSvc.asmMapped) {
+        const uint32_t len = cas_apr_asm_mem_unmap(pkt, sizeof pkt, kAsmSession, gSvc.memHandle);
+        sendBasicCmd("hal-asm-unmap", pkt, len, CAS_ASM_CMD_SHARED_MEM_UNMAP, 1000u);
+        gSvc.asmMapped = false;
+        gSvc.memHandle = 0;
+    }
+    if (gSvc.admOpened) {
+        const uint32_t len = cas_apr_adm_close(pkt, sizeof pkt, gToken++, CAS_AFE_PORT_TERTIARY_MI2S_RX, gSvc.coppId);
+        sendBasicCmd("hal-adm-close", pkt, len, CAS_ADM_CMD_DEVICE_CLOSE_V5, 1000u);
+        gSvc.admOpened = false;
+        gSvc.coppId = 0xffffu;
+    }
+    if (gSvc.afeStarted) {
+        const uint32_t len = cas_apr_afe_port_cmd(pkt, sizeof pkt, gToken++, CAS_AFE_PORT_CMD_DEVICE_STOP, CAS_AFE_PORT_TERTIARY_MI2S_RX);
+        sendBasicCmd("hal-afe-stop", pkt, len, CAS_AFE_PORT_CMD_DEVICE_STOP, 1000u);
+        gSvc.afeStarted = false;
+    }
+    if (gSvc.clkOn) {
+        const uint32_t len = cas_apr_afe_set_clock(pkt, sizeof pkt, gToken++, CAS_AFE_CLK_ID_TER_MI2S_IBIT, 0u, 0u);
+        sendBasicCmd("hal-afe-clk-off", pkt, len, CAS_AFE_SVC_CMD_SET_PARAM, 1000u);
+        gSvc.clkOn = false;
+    }
+    if (gSvc.out) memset(gSvc.out, 0, kRingFrames * kChannels * 2u);
+    __atomic_store_n(&gSvc.ctl->out_consumed, 0ULL, __ATOMIC_RELEASE);
+    __atomic_and_fetch(&gSvc.ctl->state, ~ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
+    gSvc.stops++;
+    const ShengAudioDiag *d = reinterpret_cast<const ShengAudioDiag *>(reinterpret_cast<const uint8_t *>(gSvc.ctl) + SHENG_AUDIO_DIAG_OFFSET);
+    say("hal stop (%s): #%u frames %llu late %u holes %u resync %u wr %u peak %u vol %u lead %u clk %u/%d",
+        reason, gSvc.stops, (unsigned long long)playedFrames, gSvc.ctl->out_late, gSvc.ctl->out_holes, gSvc.resyncs,
+        d->writes, d->mix_peak, d->volume_milli, gSvc.ctl->lead_frames, d->host_clock, d->host_clock_result);
+    say("hal diag #%u: io %u ahead %d..%d skew %d..%d gaps %u/%u ovl %u/%u iv %u/%u/%u/%u/%u/%u pri %d/%d tc %d",
+        gSvc.stops, d->io_frames, d->ahead_min, d->ahead_max, d->skew_min, d->skew_max,
+        d->gaps, d->gap_frames, d->overlaps, d->overlap_max,
+        d->interval[0], d->interval[1], d->interval[2], d->interval[3], d->interval[4], d->interval[5],
+        d->io_pri, d->io_pri_min, d->io_tc);
+    say("hal sync #%u: baseLead %lld drift %lld..%lld",
+        gSvc.stops, (long long)gSvc.baseLead, (long long)gSvc.driftMin, (long long)gSvc.driftMax);
+}
+
+bool startDspOutput(const Window &dmaW, uint16_t i2sLine, bool ampsReady) {
+    if (gSvc.running) return true;
+    uint8_t pkt[256];
+    RxSlot slot;
+    CasAprPacket rsp;
+    gSvc.coppId = 0xffffu;
+    gSvc.memHandle = 0;
+    gSvc.clkOn = gSvc.afeStarted = gSvc.admOpened = gSvc.asmOpened = gSvc.asmMapped = gSvc.ampsUp = false;
+
+    bool ok = false;
+    do {
+        uint32_t len = cas_apr_afe_set_clock(pkt, sizeof pkt, gToken++, CAS_AFE_CLK_ID_TER_MI2S_IBIT, 1536000u, 1u);
+        if (!sendBasicCmd("hal-clk-on", pkt, len, CAS_AFE_SVC_CMD_SET_PARAM)) break;
+        gSvc.clkOn = true;
+
+        len = cas_apr_afe_set_i2s(pkt, sizeof pkt, gToken++, CAS_AFE_PORT_TERTIARY_MI2S_RX, kSampleRate, kBitWidth,
+                                  i2sLine, CAS_AFE_I2S_STEREO, CAS_AFE_I2S_WS_INTERNAL);
+        if (!sendBasicCmd("hal-i2s-cfg", pkt, len, CAS_AFE_PORT_CMD_SET_PARAM_V2)) break;
+
+        len = cas_apr_afe_port_cmd(pkt, sizeof pkt, gToken++, CAS_AFE_PORT_CMD_DEVICE_START, CAS_AFE_PORT_TERTIARY_MI2S_RX);
+        if (!sendBasicCmd("hal-afe-start", pkt, len, CAS_AFE_PORT_CMD_DEVICE_START)) break;
+        gSvc.afeStarted = true;
+
+        len = cas_apr_adm_open_v5(pkt, sizeof pkt, gToken++, CAS_AFE_PORT_TERTIARY_MI2S_RX, kSampleRate, kChannels, kBitWidth, CAS_ADM_TOPOLOGY_DEFAULT);
+        {
+            uint32_t errSt = 0xffffffffu;
+            if (!sendApr(pkt, len) || !waitAprRsp(CAS_ADM_CMDRSP_DEVICE_OPEN_V5, CAS_ADM_CMD_DEVICE_OPEN_V5, 2000u, slot, rsp, &errSt) ||
+                rsp.payload_size < 6u || cas_apr_le32(rsp.payload) != 0) {
+                say("hal-adm-open fail (st=%u)", errSt);
+                break;
+            }
+            gSvc.coppId = cas_apr_le16(rsp.payload + 4);
+            gSvc.admOpened = true;
+        }
+        len = cas_apr_adm_set_volume(pkt, sizeof pkt, gToken++, CAS_AFE_PORT_TERTIARY_MI2S_RX, gSvc.coppId, CAS_VOL_UNITY_GAIN);
+        sendBasicCmd("hal-adm-vol", pkt, len, CAS_ADM_CMD_SET_PP_PARAMS_V5);
+
+        len = cas_apr_asm_open_write(pkt, sizeof pkt, gToken++, kAsmSession, kAsmStream, kBitWidth);
+        if (!sendBasicCmd("hal-asm-open", pkt, len, CAS_ASM_STREAM_CMD_OPEN_WRITE_V3)) break;
+        gSvc.asmOpened = true;
+
+        len = cas_apr_asm_set_volume(pkt, sizeof pkt, gToken++, kAsmSession, kAsmStream, CAS_VOL_UNITY_GAIN);
+        sendBasicCmd("hal-asm-vol", pkt, len, CAS_ASM_STREAM_CMD_SET_PP_PARAMS_V2);
+
+        len = cas_apr_asm_mem_map(pkt, sizeof pkt, kAsmSession, (uint32_t)kDmaBufPa, kDmaBufMsw, kDmaBufBytes);
+        {
+            uint32_t errSt = 0xffffffffu;
+            if (!sendApr(pkt, len) || !waitAprRsp(CAS_ASM_CMDRSP_SHARED_MEM_MAP, CAS_ASM_CMD_SHARED_MEM_MAP_REGIONS, 2000u, slot, rsp, &errSt) ||
+                rsp.payload_size < 4u) {
+                say("hal-asm-map fail (st=%u)", errSt);
+                break;
+            }
+            gSvc.memHandle = cas_apr_le32(rsp.payload);
+            gSvc.asmMapped = true;
+        }
+
+        len = cas_apr_asm_media_fmt_pcm(pkt, sizeof pkt, gToken++, kAsmSession, kAsmStream, kSampleRate, kChannels, kBitWidth);
+        if (!sendBasicCmd("hal-asm-fmt", pkt, len, CAS_ASM_DATA_CMD_MEDIA_FMT_V2)) break;
+
+        len = cas_apr_adm_matrix_map(pkt, sizeof pkt, gToken++, kAsmSession, gSvc.coppId);
+        if (!sendBasicCmd("hal-adm-map", pkt, len, CAS_ADM_CMD_MATRIX_MAP_ROUTINGS_V5)) break;
+
+        len = cas_apr_asm_run(pkt, sizeof pkt, gToken++, kAsmSession, kAsmStream);
+        if (!sendBasicCmd("hal-asm-run", pkt, len, CAS_ASM_SESSION_CMD_RUN_V2)) break;
+
+        // Prime kInFlight (4) silent periods so I2S clocks lock before amps power up
+        gWriteDoneCount = 0;
+        gWriteDoneErr = 0;
+        gSvc.seqId = 0;
+        bool primeOk = true;
+        for (uint32_t s = 0; s < kInFlight; ++s) {
+            const uint32_t off = s * kSlotStride;
+            memset(const_cast<uint8_t *>(dmaW.va + off), 0, kPeriodBytes);
+            cacheClean(dmaW.va + off, kPeriodBytes);
+            len = cas_apr_asm_write(pkt, sizeof pkt, (s << 16) | 0x02000000u, kAsmSession, kAsmStream,
+                                    (uint32_t)(kDmaBufPa + off), kDmaBufMsw, gSvc.memHandle, kPeriodBytes, gSvc.seqId++);
+            if (!sendApr(pkt, len)) {primeOk = false; break;}
+        }
+        if (!primeOk) break;
+        IOSleep(20);
+
+        if (ampsReady) {
+            CasCs35Step pup[CAS_CS35_MAX_STEPS];
+            const unsigned pn = cas_cs35l41_power_up_steps(pup);
+            if (!ampRunSteps(0x40, pup, pn) || !ampRunSteps(0x42, pup, pn)) break;
+            gSvc.ampsUp = true;
+            IOSleep(10);
+            if (!checkAmpsFaultOnly("hal-start")) break;
+        }
+        ok = true;
+    } while (false);
+
+    if (!ok) {
+        stopDspOutput("start-fail");
+        return false;
+    }
+
+    // Drain any prime WRITE_DONE_V2 events already queued while amps powered up
+    while (popRx(slot)) {
+        if (cas_apr_parse(slot.data, slot.length, &rsp) == 0 && rsp.opcode == CAS_ASM_DATA_EVENT_WRITE_DONE_V2) {
+            gWriteDoneCount++;
+        }
+    }
+    gSvc.inFlight = gWriteDoneCount < kInFlight ? (kInFlight - gWriteDoneCount) : 0u;
+    gSvc.primeRemain = gSvc.inFlight;
+    gSvc.next = gSvc.done = gSvc.first = (framesNow() + kPeriodFrames - 1u) / kPeriodFrames;
+    gSvc.ctl->out_frames = 0;
+    gSvc.baseLead = 0;
+    gSvc.driftMin = 0x7fffffff;
+    gSvc.driftMax = -0x7fffffff;
+    gSvc.lastDoneMs = nowMs();
+    gSvc.running = true;
+    while (gSvc.inFlight < kInFlight && submitRingPeriod(dmaW, gSvc.next)) gSvc.next++;
+    __atomic_or_fetch(&gSvc.ctl->state, ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
+    gSvc.starts++;
+    say("hal start #%u (copp=%u hdl=%x first=%llu lead=%u)", gSvc.starts, gSvc.coppId, gSvc.memHandle,
+        (unsigned long long)gSvc.first, gSvc.ctl->lead_frames);
+    return true;
+}
+
+void serveCoreAudio(const Window &dmaW, uint16_t i2sLine, bool ampsReady) {
+    if (!setupSharedHal() || !publishHalService()) {
+        say("hal service setup failed");
+        return;
+    }
+    __atomic_store_n(&gSvc.ctl->state, gSvc.ctl->state | ShengAudioOutputReady, __ATOMIC_RELEASE);
+    __atomic_store_n(&gSvc.serving, 1u, __ATOMIC_RELEASE);
+    say("ShengAudio CoreAudio HAL service published and serving");
+
+    RxSlot slot;
+    CasAprPacket rsp;
+    uint32_t pollCounter = 0;
+    for (;;) {
+        const uint32_t want = __atomic_load_n(&gSvc.want, __ATOMIC_ACQUIRE);
+        if (want & ShengAudioOutputRunning) {
+            gSvc.stopAsked = 0;
+            if (!gSvc.running) {
+                if (!startDspOutput(dmaW, i2sLine, ampsReady)) IOSleep(500);
+            }
+        } else if (gSvc.running) {
+            if (!gSvc.stopAsked) gSvc.stopAsked = nowMs();
+            else if (nowMs() - gSvc.stopAsked >= kKeepMs) {
+                gSvc.stopAsked = 0;
+                stopDspOutput("idle");
+            }
+        }
+
+        bool processed = false;
+        while (popRx(slot)) {
+            processed = true;
+            if (cas_apr_parse(slot.data, slot.length, &rsp) != 0) continue;
+            if (rsp.opcode == CAS_ASM_DATA_EVENT_WRITE_DONE_V2 && gSvc.running) {
+                gSvc.lastDoneMs = nowMs();
+                if (gSvc.inFlight) gSvc.inFlight--;
+                if (gSvc.primeRemain) {
+                    gSvc.primeRemain--;
+                } else {
+                    gSvc.done++;
+                    gSvc.ctl->out_frames = (gSvc.done - gSvc.first) * kPeriodFrames;
+                    syncPlayback();
+                }
+                while (gSvc.inFlight < kInFlight && submitRingPeriod(dmaW, gSvc.next)) gSvc.next++;
+                if (ampsReady && ++pollCounter >= 200u) {
+                    pollCounter = 0;
+                    if (!checkOneAmpFault("hal-run", gSvc.ampPollIdx++)) {
+                        stopDspOutput("amp-fault");
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (gSvc.running && nowMs() - gSvc.lastDoneMs > 500u) {
+            say("hal dsp stall (inFlight=%u gfsr=%x)", gSvc.inFlight, rd32(gSmmuW, 0x48));
+            stopDspOutput("dsp-stall");
+        }
+        if (!processed) waitEventMs(gSvc.running ? 20u : 250u);
+    }
+}
+
+void audioThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "cas-audio");
+
+    uint32_t toneMs = 1000u, attenDb = 20u, gainStep = gAudioMode >= 3u ? 6u : 4u, freqHz = 1000u, noAmp = 0u, openloop = 1u, dtmfMs = 0u;
     PE_parse_boot_argn("cas-audio-tone-ms", &toneMs, sizeof toneMs);
     PE_parse_boot_argn("cas-audio-atten", &attenDb, sizeof attenDb);
     PE_parse_boot_argn("cas-audio-gain", &gainStep, sizeof gainStep);
@@ -814,6 +1227,12 @@ void audioThread(void *, wait_result_t) {
         if (gDiag) dumpAmpState("init");
     }
 
+    // Stage 2 (cas-audio=3): publish ShengAudio CoreAudio HAL service immediately without boot tone.
+    if (gAudioMode == 3u) {
+        serveCoreAudio(dmaW, i2sLine, ampsReady);
+        return;
+    }
+
     // 5. Q6AFE: enable TERT_MI2S_IBIT (1.536 MHz), configure I2S on port 0x1004, start port
     bool clkOn = false, afeStarted = false, admOpened = false, asmOpened = false, asmMapped = false;
     uint16_t coppId = 0xffffu;
@@ -897,7 +1316,7 @@ void audioThread(void *, wait_result_t) {
         gWriteDoneErr = 0;
         gWriteDoneLogged = false;
         uint32_t sent = 0;
-        for (uint32_t s = 0; s < kSlots; ++s) {
+        for (uint32_t s = 0; s < kInFlight; ++s) {
             const uint32_t off = s * kSlotStride;
             memset(const_cast<uint8_t *>(dmaW.va + off), 0, kPeriodBytes);
             cacheClean(dmaW.va + off, kPeriodBytes);
@@ -935,8 +1354,8 @@ void audioThread(void *, wait_result_t) {
         uint32_t nextTone = 0;
         bool aborted = false;
         while (nextTone < totalPeriods && !aborted) {
-            // Wait until fewer than kSlots periods are in flight
-            if (sent - gWriteDoneCount >= kSlots) {
+            // Wait until fewer than kInFlight periods are in flight
+            if (sent - gWriteDoneCount >= kInFlight) {
                 if (!waitAprRsp(CAS_ASM_DATA_EVENT_WRITE_DONE_V2, 0, 500u, slot, rsp, nullptr)) {
                     say("write_done timeout at sent=%u done=%u gfsr=%x", sent, gWriteDoneCount, rd32(gSmmuW, 0x48));
                     aborted = true;
@@ -1007,8 +1426,8 @@ void audioThread(void *, wait_result_t) {
             irqPost[0][0], irqPost[0][1], irqPost[1][0], irqPost[1][1]);
     } while (false);
 
-    // 9. Clean teardown (amps already powered down; now hold reset low and close DSP path)
-    if (ampsReady) ampBusShutdown();
+    // 9. Clean teardown (amps already powered down; close DSP path; hold reset low only in one-shot mode 2)
+    if (ampsReady && gAudioMode == 2u) ampBusShutdown();
     if (asmOpened) {
         const uint32_t len = cas_apr_asm_close(pkt, sizeof pkt, gToken++, kAsmSession, kAsmStream);
         sendBasicCmd("asm-close", pkt, len, CAS_ASM_STREAM_CMD_CLOSE, 1000u);
@@ -1029,11 +1448,38 @@ void audioThread(void *, wait_result_t) {
         const uint32_t len = cas_apr_afe_set_clock(pkt, sizeof pkt, gToken++, CAS_AFE_CLK_ID_TER_MI2S_IBIT, 0u, 0u);
         sendBasicCmd("afe-clk-off", pkt, len, CAS_AFE_SVC_CMD_SET_PARAM, 1000u);
     }
+    if (gAudioMode >= 4u) {
+        say("boot tone done; entering CoreAudio HAL service");
+        serveCoreAudio(dmaW, i2sLine, ampsReady);
+        return;
+    }
     unmapWin(dmaW);
     say("teardown complete");
 }
 
 } // namespace
+
+extern "C" IOBufferMemoryDescriptor *sheng_audio_memory(uint32_t type) {
+    if (!__atomic_load_n(&gSvc.serving, __ATOMIC_ACQUIRE)) return nullptr;
+    IOBufferMemoryDescriptor *m = type == ShengAudioMemoryControl ? gSvc.control.get() :
+                                  type == ShengAudioMemoryOutput  ? gSvc.outRing.get() :
+                                  type == ShengAudioMemoryInput   ? gSvc.inRing.get()  : nullptr;
+    if (m) m->retain();
+    return m;
+}
+
+extern "C" int sheng_audio_request(uint32_t selector) {
+    if (!__atomic_load_n(&gSvc.serving, __ATOMIC_ACQUIRE)) return -1;
+    switch (selector) {
+    case ShengAudioStartOutput: __atomic_or_fetch(&gSvc.want, ShengAudioOutputRunning, __ATOMIC_ACQ_REL); break;
+    case ShengAudioStopOutput:  __atomic_and_fetch(&gSvc.want, ~ShengAudioOutputRunning, __ATOMIC_ACQ_REL); break;
+    case ShengAudioStartInput:  __atomic_or_fetch(&gSvc.want, ShengAudioInputRunning, __ATOMIC_ACQ_REL); break;
+    case ShengAudioStopInput:   __atomic_and_fetch(&gSvc.want, ~ShengAudioInputRunning, __ATOMIC_ACQ_REL); break;
+    default: return -1;
+    }
+    wakeAudio();
+    return 0;
+}
 
 // Called right after cas_adsp_probe() in LegacyDisplayProbe.cpp so "apr_audio_svc" is registered before the DSP opens it.
 extern "C" void cas_audio_probe(void) {
@@ -1043,6 +1489,7 @@ extern "C" void cas_audio_probe(void) {
     if (!sheng_adsp_channel || !sheng_adsp_send) {say("adsp channel API missing"); return;}
     gLock = IOLockAlloc();
     if (!gLock) return;
+    gAudioMode = mode;
     const ShengAdspClient client = {aprStateCb, aprReceiveCb};
     gAprCh = sheng_adsp_channel("apr_audio_svc", kAprIntentSize, kAprIntentCount, 0, &client, nullptr);
     if (!gAprCh) {say("apr_audio_svc register fail"); return;}
