@@ -16,7 +16,8 @@
 //   cas-audio-gain=<step>    CS35L41 analog gain step (default 4 = 12 dB, clamped to 0..12)
 //   cas-audio-freq=<hz>      tone frequency in Hz (default 1000, clamped to 400..4000)
 //   cas-audio-no-amp=1       run ADSP/SMMU/MI2S path without powering up the amplifiers
-//   cas-audio-openloop=1     leave the amp PLL in open loop (default 0 = closed loop, as the mainline driver does)
+//   cas-audio-openloop=0|1   CS35L41 PLL_CLK_CTRL bit 16 (default 1 = stock audio_cs35l41.ko behavior)
+//   cas-audio-dtmf=<ms>      also play a quiet 660 Hz Q6AFE DTMF chirp after the ASM tone (0 = off, clamped to 100..600)
 //   cas-audio-diag=1         print the amps' interrupt status, the programmed registers and the MI2S pin mux each step
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
@@ -45,10 +46,8 @@ constexpr uint64_t kTlmmNorth = 0x0f900000ULL;
 constexpr uint64_t kDmaBufPa = 0xd0000000ULL;
 constexpr uint32_t kDmaBufBytes = 64u * 1024u;
 constexpr uint16_t kAudioStreamId = 0x1801u;
-/* TODO(au-013): buf_addr_msw in asm_data_cmd_write_v2 and mem_region_msw in the shared-memory map are the buffer
- * address's upper 32 bits. This value is the stream id (1), so the DSP is asked for 0x1_d0000000 instead of 0xd0000000;
- * setting it to 0 is the next test. The two images that carried that change (au-010, au-011) never reached the display and
- * fell back to recovery, while the unchanged source (au-012) boots, so it has to be retried before it is believed. */
+/* ADSP SMMU encoding (verified against stock msm_audio_ion_dma_map and UniXNU-sheng):
+ * the DSP packs the audio SMMU context index (stream_id & 0xf = 1) into the upper 32 bits of shared-memory addresses. */
 constexpr uint32_t kDmaBufMsw = kAudioStreamId & 0xfu;
 
 constexpr unsigned kPinSck = 133, kPinSd0 = 134, kPinWs = 135, kPinSd1 = 137; // TLMM west (0x0f100000)
@@ -100,6 +99,14 @@ void wr32(const Window &w, uint64_t at, uint32_t v) {
     *reinterpret_cast<volatile uint32_t *>(w.va + at) = v;
     __asm__ volatile("dsb sy" ::: "memory");
 }
+void cacheClean(const volatile void *va, uint32_t bytes) {
+    const uintptr_t start = reinterpret_cast<uintptr_t>(va) & ~63ULL;
+    const uintptr_t end = reinterpret_cast<uintptr_t>(va) + bytes;
+    for (uintptr_t p = start; p < end; p += 64u) {
+        __asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
 
 __attribute__((format(printf, 1, 2))) void say(const char *fmt, ...) {
     char line[160];
@@ -126,6 +133,7 @@ uint32_t gRxHead, gRxCount;
 uint32_t gRxDropped;
 uint32_t gWriteDoneCount;
 uint32_t gWriteDoneErr;
+bool gWriteDoneLogged;
 bool gDiag; // cas-audio-diag=1
 uint32_t gToken = 1;
 
@@ -197,9 +205,16 @@ bool waitAprRsp(uint32_t wantOpcode, uint32_t cmdOpcode, uint32_t timeoutMs, RxS
             if (cas_apr_parse(outSlot.data, outSlot.length, &outPkt) != 0) continue;
             if (outPkt.opcode == CAS_ASM_DATA_EVENT_WRITE_DONE_V2) {
                 gWriteDoneCount++;
-                if (outPkt.payload_size >= 12u) {
-                    const uint32_t st = cas_apr_le32(outPkt.payload + 8);
+                /* asm_data_event_write_done_v2 payload: lsw(+0), msw(+4), mem_map_handle(+8), status(+12). */
+                if (outPkt.payload_size >= 16u) {
+                    const uint32_t st = cas_apr_le32(outPkt.payload + 12);
                     if (st) gWriteDoneErr = st;
+                    if (gDiag && !gWriteDoneLogged) {
+                        gWriteDoneLogged = true;
+                        say("write_done[0]: lsw=%x msw=%x hdl=%x st=%x (len=%u)",
+                            cas_apr_le32(outPkt.payload + 0), cas_apr_le32(outPkt.payload + 4),
+                            cas_apr_le32(outPkt.payload + 8), st, outPkt.payload_size);
+                    }
                 }
                 if (wantOpcode == CAS_ASM_DATA_EVENT_WRITE_DONE_V2) return true;
                 continue;
@@ -357,6 +372,67 @@ bool ampRunSteps(uint8_t addr, const CasCs35Step *steps, unsigned count) {
     return true;
 }
 
+bool ampWaitOtpDone(uint8_t addr) {
+    uint32_t s4 = 0;
+    bool done = false;
+    for (unsigned i = 0; i < 50u; ++i) {
+        if (!ampRead(addr, CS35L41_IRQ1_STATUS4, s4)) {say("amp 0x%02x rd st4 fail", addr); return false;}
+        if (s4 & CS35L41_IRQ4_OTP_BOOT_DONE) {done = true; break;}
+        IOSleep(1);
+    }
+    uint32_t s3 = 0;
+    ampRead(addr, CS35L41_IRQ1_STATUS3, s3);
+    if (!done || (s3 & CS35L41_IRQ3_OTP_BOOT_ERR)) {
+        say("amp 0x%02x otp boot warn done=%u st3=%x st4=%x", addr, done, s3, s4);
+    }
+    return true;
+}
+
+bool ampUnpackOtp(uint8_t addr) {
+    uint32_t otpid = 0;
+    if (!ampRead(addr, CS35L41_OTPID, otpid)) {say("amp 0x%02x rd otpid fail", addr); return false;}
+    uint32_t words[CS35L41_OTP_SIZE_WORDS] = {};
+    for (unsigned i = 0; i < CS35L41_OTP_SIZE_WORDS; ++i) {
+        if (!ampRead(addr, CS35L41_OTP_MEM0 + 4u * i, words[i])) {
+            say("amp 0x%02x rd otp[%u] fail", addr, i);
+            return false;
+        }
+    }
+    CasCs35OtpUpdate updates[CAS_CS35_MAX_OTP_REGS];
+    const int n = cas_cs35l41_otp_unpack(otpid, words, updates, CAS_CS35_MAX_OTP_REGS);
+    if (n < 0) {
+        say("amp 0x%02x otp unsupported otpid=%x w0=%x w2=%x", addr, otpid, words[0], words[2]);
+        return true;
+    }
+    if (!ampWrite(addr, CS35L41_TEST_KEY_CTRL, 0x55u) || !ampWrite(addr, CS35L41_TEST_KEY_CTRL, 0xaau)) {
+        say("amp 0x%02x otp unlock fail", addr);
+        return false;
+    }
+    bool ok = true;
+    unsigned written = 0;
+    for (int i = 0; i < n; ++i) {
+        uint32_t cur = 0;
+        if (!ampRead(addr, updates[i].reg, cur)) {
+            say("amp 0x%02x otp rd %x fail", addr, updates[i].reg);
+            ok = false;
+            break;
+        }
+        const uint32_t next = (cur & ~updates[i].mask) | (updates[i].value & updates[i].mask);
+        if (next != cur) {
+            if (!ampWrite(addr, updates[i].reg, next)) {
+                say("amp 0x%02x otp wr %x fail", addr, updates[i].reg);
+                ok = false;
+                break;
+            }
+            written++;
+        }
+    }
+    const bool locked = ampWrite(addr, CS35L41_TEST_KEY_CTRL, 0xccu) && ampWrite(addr, CS35L41_TEST_KEY_CTRL, 0x33u);
+    if (!locked) say("amp 0x%02x otp lock fail", addr);
+    if (ok && locked) say("amp 0x%02x otp id=%u applied %u/%d regs", addr, otpid, written, n);
+    return ok && locked;
+}
+
 bool ampBusInit() {
     if (!mapWin(gBus.resetW, kTlmmNorth + kPinReset * 0x1000ULL, 0x1000) ||
         !mapWin(gBus.sdaW, kTlmmNorth + kPinSda * 0x1000ULL, 0x1000) ||
@@ -431,6 +507,7 @@ bool setupMi2sPins() {
 // Follows WifiProbe.c's proven cas rules: never touch any bank referenced by a valid SMR or with SCTLR.M=1,
 // pick a free non-TRANSLATE SMR slot, configure CBA2R=VA64, CBAR=S1_TRANS_S2_BYPASS, SCTLR=0, S2CR before SMR.
 Window gSmmuW;
+uint64_t gSmmuCbOff;
 bool setupAudioSmmu() {
     Window hdr = {};
     if (!mapWin(hdr, kSmmuBase, 0x1000)) {say("smmu hdr map fail"); return false;}
@@ -460,6 +537,7 @@ bool setupAudioSmmu() {
                     if (b < banks && !(rd32(gSmmuW, (uint64_t)(pages + b) * 4096u) & 1u)) {
                         already = true;
                         slot = i;
+                        gSmmuCbOff = (uint64_t)(pages + b) * 4096ULL;
                     }
                 }
                 if (!already) return false;
@@ -495,6 +573,7 @@ bool setupAudioSmmu() {
     const uint32_t wantSmr = 0x80000000u | kAudioStreamId;
     wr32(gSmmuW, 0x800u + 4u * slot, wantSmr);
     if (rd32(gSmmuW, 0x800u + 4u * slot) != wantSmr) {say("smmu smr readback fail"); return false;}
+    gSmmuCbOff = cb;
     say("smmu 0x%x -> slot %u bank %u (gfsr %x)", kAudioStreamId, slot, bank, rd32(gSmmuW, 0x48));
     return true;
 }
@@ -517,14 +596,14 @@ void fillTonePeriod(int16_t *dst, uint32_t periodIndex, uint32_t totalPeriods, u
         dst[2 * i] = (int16_t)sample;
         dst[2 * i + 1] = (int16_t)sample;
     }
-    __asm__ volatile("dsb sy" ::: "memory");
+    cacheClean(dst, kPeriodBytes);
 }
 
-void dumpAmpState(const char *when);
+void dumpAmpState(const char *when, bool full = true);
 
-bool checkAmpsClean(const char *when, uint32_t outIrq[2][2]) {
+bool checkAmpsClean(const char *when, uint32_t outIrq[2][2], bool fullDiag = true) {
     const uint8_t addrs[2] = {0x40, 0x42};
-    if (gDiag) dumpAmpState(when);
+    if (gDiag) dumpAmpState(when, fullDiag);
     bool ok = true;
     for (unsigned a = 0; a < 2; ++a) {
         uint32_t s1 = 0, s2 = 0;
@@ -545,12 +624,18 @@ bool checkAmpsClean(const char *when, uint32_t outIrq[2][2]) {
 
 // cas-audio-diag=1: what the amps report and what the probe actually programmed, at each step of the tone.
 // PLL_LOCK (STATUS3 bit 1) staying 0 while the stream runs means no BCLK/FSYNC reached the amp, whatever the DSP says.
-void dumpAmpState(const char *when) {
+void dumpAmpState(const char *when, bool full) {
     static const struct {uint32_t reg; const char *name;} regs[] = {
         {CS35L41_PLL_CLK_CTRL, "pll"}, {CS35L41_GLOBAL_CLK_CTRL, "gclk"}, {CS35L41_FS_MON_0, "fsmon"},
         {CS35L41_SP_ENABLES, "spen"}, {CS35L41_SP_FORMAT, "fmt"}, {CS35L41_SP_FRAME_RX_SLOT, "slot"},
         {CS35L41_SP_RX_WL, "wl"}, {CS35L41_DAC_PCM1_SRC, "src"}, {CS35L41_AMP_DIG_VOL_CTRL, "vol"},
         {CS35L41_AMP_GAIN_CTRL, "gain"}, {CS35L41_PWR_CTRL1, "pw1"}, {CS35L41_PWR_CTRL2, "pw2"},
+    };
+    static const struct {uint32_t reg; const char *name;} xregs[] = {
+        {CS35L41_OTPID, "otpid"}, {CS35L41_PWR_CTRL3, "pw3"}, {CS35L41_CTRL_OVRRIDE, "ovr"},
+        {CS35L41_AMP_OUT_MUTE, "mute"}, {CS35L41_BSTCVRT_VCTRL1, "v1"}, {CS35L41_BSTCVRT_VCTRL2, "v2"},
+        {CS35L41_VPBR_CFG, "vpbr"}, {CS35L41_VPBR_STATUS, "vpst"}, {CS35L41_NG_CFG, "ng"},
+        {CS35L41_DAC_MSM_CFG, "dacm"},
     };
     const uint8_t addrs[2] = {0x40, 0x42};
     for (unsigned a = 0; a < 2; ++a) {
@@ -558,15 +643,24 @@ void dumpAmpState(const char *when) {
         for (unsigned i = 0; i < 4; ++i) ampRead(addrs[a], CS35L41_IRQ1_STATUS1 + 4u * i, s[i]);
         say("%s: amp %02x st %x %x %x %x pll %u otp %u ramp %u", when, addrs[a], s[0], s[1], s[2], s[3],
             !!(s[2] & CS35L41_IRQ3_PLL_LOCK), !!(s[3] & CS35L41_IRQ4_OTP_BOOT_DONE), !!(s[1] & 1u));
+        if (!full) continue;
         uint32_t v[12] = {};
         for (unsigned i = 0; i < 12; ++i) ampRead(addrs[a], regs[i].reg, v[i]);
         say("%s: amp %02x %s %x %s %x %s %x %s %x %s %x %s %x", when, addrs[a],
             regs[0].name, v[0], regs[1].name, v[1], regs[2].name, v[2], regs[3].name, v[3], regs[4].name, v[4], regs[5].name, v[5]);
         say("%s: amp %02x %s %x %s %x %s %x %s %x %s %x %s %x", when, addrs[a],
             regs[6].name, v[6], regs[7].name, v[7], regs[8].name, v[8], regs[9].name, v[9], regs[10].name, v[10], regs[11].name, v[11]);
+        uint32_t xv[10] = {};
+        for (unsigned i = 0; i < 10; ++i) ampRead(addrs[a], xregs[i].reg, xv[i]);
+        say("%s: amp %02x %s %x %s %x %s %x %s %x %s %x", when, addrs[a],
+            xregs[0].name, xv[0], xregs[1].name, xv[1], xregs[2].name, xv[2], xregs[3].name, xv[3], xregs[4].name, xv[4]);
+        say("%s: amp %02x %s %x %s %x %s %x %s %x %s %x", when, addrs[a],
+            xregs[5].name, xv[5], xregs[6].name, xv[6], xregs[7].name, xv[7], xregs[8].name, xv[8], xregs[9].name, xv[9]);
     }
-    say("%s: pins %x %x %x %x", when, rd32(gMi2sPins[0], 0), rd32(gMi2sPins[1], 0), rd32(gMi2sPins[2], 0),
-        rd32(gMi2sPins[3], 0));
+    if (full) {
+        say("%s: pins %x %x %x %x", when, rd32(gMi2sPins[0], 0), rd32(gMi2sPins[1], 0), rd32(gMi2sPins[2], 0),
+            rd32(gMi2sPins[3], 0));
+    }
 }
 
 void powerDownBothAmps() {
@@ -579,13 +673,14 @@ void powerDownBothAmps() {
 void audioThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "cas-audio-tone");
 
-    uint32_t toneMs = 1000u, attenDb = 20u, gainStep = 4u, freqHz = 1000u, noAmp = 0u, openloop = 0u;
+    uint32_t toneMs = 1000u, attenDb = 20u, gainStep = 4u, freqHz = 1000u, noAmp = 0u, openloop = 1u, dtmfMs = 0u;
     PE_parse_boot_argn("cas-audio-tone-ms", &toneMs, sizeof toneMs);
     PE_parse_boot_argn("cas-audio-atten", &attenDb, sizeof attenDb);
     PE_parse_boot_argn("cas-audio-gain", &gainStep, sizeof gainStep);
     PE_parse_boot_argn("cas-audio-freq", &freqHz, sizeof freqHz);
     PE_parse_boot_argn("cas-audio-no-amp", &noAmp, sizeof noAmp);
     PE_parse_boot_argn("cas-audio-openloop", &openloop, sizeof openloop);
+    PE_parse_boot_argn("cas-audio-dtmf", &dtmfMs, sizeof dtmfMs);
     uint32_t diag = 0;
     PE_parse_boot_argn("cas-audio-diag", &diag, sizeof diag);
     gDiag = diag != 0;
@@ -600,6 +695,10 @@ void audioThread(void *, wait_result_t) {
     if (gainStep > 12u) gainStep = 12u;
     if (freqHz < 400u) freqHz = 400u;
     if (freqHz > 4000u) freqHz = 4000u;
+    if (dtmfMs != 0u) {
+        if (dtmfMs < 100u) dtmfMs = 100u;
+        if (dtmfMs > 600u) dtmfMs = 600u;
+    }
 
     // 1. Wait for GLINK "apr_audio_svc" to come up (ADSP boots ~45-95 s after kernel start)
     uint64_t deadline;
@@ -611,7 +710,8 @@ void audioThread(void *, wait_result_t) {
         }
         waitEventMs(250u);
     }
-    say("apr_audio_svc up (tone %u ms, %u Hz, -%u dB, gain %u, noamp %u)", toneMs, freqHz, attenDb, gainStep, noAmp);
+    say("apr_audio_svc up (tone %u ms, %u Hz, -%u dB, gain %u, ol %u, dtmf %u, noamp %u)",
+        toneMs, freqHz, attenDb, gainStep, openloop, dtmfMs, noAmp);
     IOSleep(200);
 
     // 2. Q6Core readiness + service versions
@@ -652,7 +752,7 @@ void audioThread(void *, wait_result_t) {
         return;
     }
     memset(const_cast<uint8_t *>(dmaW.va), 0, kDmaBufBytes);
-    __asm__ volatile("dsb sy" ::: "memory");
+    cacheClean(dmaW.va, kDmaBufBytes);
 
     if (!setupAudioSmmu()) {
         unmapWin(dmaW);
@@ -675,6 +775,10 @@ void audioThread(void *, wait_result_t) {
         const unsigned slots[2] = {1u, 0u}; // 0x40 = right/main (slot 1), 0x42 = earpiece/RCV (slot 0)
         bool bothOk = true;
         for (unsigned a = 0; a < 2; ++a) {
+            if (!ampWaitOtpDone(addrs[a])) {
+                bothOk = false;
+                break;
+            }
             uint32_t devid = 0, revid = 0, pwr2 = 0;
             if (!ampRead(addrs[a], CS35L41_DEVID, devid) || !ampRead(addrs[a], CS35L41_REVID, revid) ||
                 !ampRead(addrs[a], CS35L41_PWR_CTRL2, pwr2)) {
@@ -689,6 +793,11 @@ void audioThread(void *, wait_result_t) {
                 break;
             }
             CasCs35Step steps[CAS_CS35_MAX_STEPS];
+            const unsigned en = cas_cs35l41_errata_steps(steps);
+            if (!ampRunSteps(addrs[a], steps, en) || !ampUnpackOtp(addrs[a])) {
+                bothOk = false;
+                break;
+            }
             const unsigned n = cas_cs35l41_init_steps(steps, slots[a], gainStep, openloop);
             if (!ampRunSteps(addrs[a], steps, n)) {
                 bothOk = false;
@@ -749,10 +858,16 @@ void audioThread(void *, wait_result_t) {
         }
         if (!admOpened) break;
 
-        // 7. Q6ASM: open write stream, map 64 KiB DMA buffer, set PCM media format, map ADM matrix, run stream
+        len = cas_apr_adm_set_volume(pkt, sizeof pkt, gToken++, CAS_AFE_PORT_TERTIARY_MI2S_RX, coppId, CAS_VOL_UNITY_GAIN);
+        if (sendBasicCmd("adm-vol", pkt, len, CAS_ADM_CMD_SET_PP_PARAMS_V5)) say("adm unity gain set");
+
+        // 7. Q6ASM: open write stream, set unity gain, map 64 KiB DMA buffer, set PCM media format, map ADM matrix, run stream
         len = cas_apr_asm_open_write(pkt, sizeof pkt, gToken++, kAsmSession, kAsmStream, kBitWidth);
         if (!sendBasicCmd("asm-open", pkt, len, CAS_ASM_STREAM_CMD_OPEN_WRITE_V3)) break;
         asmOpened = true;
+
+        len = cas_apr_asm_set_volume(pkt, sizeof pkt, gToken++, kAsmSession, kAsmStream, CAS_VOL_UNITY_GAIN);
+        if (sendBasicCmd("asm-vol", pkt, len, CAS_ASM_STREAM_CMD_SET_PP_PARAMS_V2)) say("asm unity gain set");
 
         len = cas_apr_asm_mem_map(pkt, sizeof pkt, kAsmSession, (uint32_t)kDmaBufPa, kDmaBufMsw, kDmaBufBytes);
         {
@@ -780,11 +895,12 @@ void audioThread(void *, wait_result_t) {
         // 8. Prime 4 silent periods so I2S clocks & framing settle before amps power up
         gWriteDoneCount = 0;
         gWriteDoneErr = 0;
+        gWriteDoneLogged = false;
         uint32_t sent = 0;
         for (uint32_t s = 0; s < kSlots; ++s) {
             const uint32_t off = s * kSlotStride;
             memset(const_cast<uint8_t *>(dmaW.va + off), 0, kPeriodBytes);
-            __asm__ volatile("dsb sy" ::: "memory");
+            cacheClean(dmaW.va + off, kPeriodBytes);
             len = cas_apr_asm_write(pkt, sizeof pkt, (s << 16) | 0x02000000u, kAsmSession, kAsmStream,
                                     (uint32_t)(kDmaBufPa + off), kDmaBufMsw, memHandle, kPeriodBytes, sent);
             if (!sendApr(pkt, len)) {say("prime write %u fail", s); break;}
@@ -834,7 +950,7 @@ void audioThread(void *, wait_result_t) {
                 fillTonePeriod(dst, nextTone, tonePeriods, freqHz, attenDb, phaseAcc);
             } else {
                 memset(dst, 0, kPeriodBytes);
-                __asm__ volatile("dsb sy" ::: "memory");
+                cacheClean(dst, kPeriodBytes);
             }
             len = cas_apr_asm_write(pkt, sizeof pkt, (s << 16) | 0x02000000u, kAsmSession, kAsmStream,
                                     (uint32_t)(kDmaBufPa + off), kDmaBufMsw, memHandle, kPeriodBytes, sent);
@@ -843,7 +959,7 @@ void audioThread(void *, wait_result_t) {
             nextTone++;
 
             if (ampsUp && nextTone == 20u) {
-                if (!checkAmpsClean("mid", irqMid)) {
+                if (!checkAmpsClean("mid", irqMid, false)) {
                     powerDownBothAmps();
                     ampsUp = false;
                     aborted = true;
@@ -859,13 +975,34 @@ void audioThread(void *, wait_result_t) {
             if (!waitAprRsp(CAS_ASM_DATA_EVENT_WRITE_DONE_V2, 0, 100u, slot, rsp, nullptr)) break;
         }
 
+        if (ampsUp) checkAmpsClean("end", irqPost);
+
+        // Optional AFE-internal DTMF bisection chirp (bypasses ASM/ADM/SMMU/DRAM; pure 660 Hz at ~-20.5 dB Q13)
+        if (!aborted && dtmfMs != 0u && (ampsUp || noAmp)) {
+            IOSleep(200);
+            len = cas_apr_afe_dtmf_ctl(pkt, sizeof pkt, gToken++, CAS_AFE_PORT_TERTIARY_MI2S_RX,
+                                       (int64_t)dtmfMs, 660u, 660u, 0x0300u);
+            if (sendBasicCmd("afe-dtmf-on", pkt, len, CAS_AFE_PORTS_CMD_DTMF_CTL)) {
+                say("afe dtmf 660 Hz %u ms (-20 dB) started", dtmfMs);
+                IOSleep(dtmfMs + 100u);
+                len = cas_apr_afe_dtmf_ctl(pkt, sizeof pkt, gToken++, CAS_AFE_PORT_TERTIARY_MI2S_RX,
+                                           0, 660u, 660u, 0u);
+                sendBasicCmd("afe-dtmf-off", pkt, len, CAS_AFE_PORTS_CMD_DTMF_CTL, 1000u);
+                if (ampsUp) {
+                    uint32_t irqDtmf[2][2] = {};
+                    checkAmpsClean("dtmf", irqDtmf, false);
+                }
+            }
+        }
+
         if (ampsUp) {
-            checkAmpsClean("end", irqPost);
             powerDownBothAmps();
             ampsUp = false;
         }
-        say("tone done: sent %u done %u err %u drop %u gfsr %x, mid %x/%x %x/%x, end %x/%x %x/%x",
-            sent, gWriteDoneCount, gWriteDoneErr, gRxDropped, rd32(gSmmuW, 0x48),
+        const uint32_t cbFsr = gSmmuCbOff ? rd32(gSmmuW, gSmmuCbOff + 0x58u) : 0u;
+        const uint32_t cbFar = gSmmuCbOff ? rd32(gSmmuW, gSmmuCbOff + 0x60u) : 0u;
+        say("tone done: sent %u done %u err %u drop %u gfsr %x cb %x/%x, mid %x/%x %x/%x, end %x/%x %x/%x",
+            sent, gWriteDoneCount, gWriteDoneErr, gRxDropped, rd32(gSmmuW, 0x48), cbFsr, cbFar,
             irqMid[0][0], irqMid[0][1], irqMid[1][0], irqMid[1][1],
             irqPost[0][0], irqPost[0][1], irqPost[1][0], irqPost[1][1]);
     } while (false);

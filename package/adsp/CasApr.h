@@ -36,6 +36,7 @@ extern "C" {
 #define CAS_AFE_PORT_CMD_DEVICE_STOP      0x000100e6u
 #define CAS_AFE_PORT_CMD_SET_PARAM_V2     0x000100efu
 #define CAS_AFE_SVC_CMD_SET_PARAM         0x000100f3u
+#define CAS_AFE_PORTS_CMD_DTMF_CTL        0x00010102u
 #define CAS_AFE_MODULE_AUDIO_DEV_INTF     0x0001020cu
 #define CAS_AFE_PARAM_ID_I2S_CONFIG       0x0001020du
 #define CAS_AFE_MODULE_CLOCK_SET          0x0001028fu
@@ -50,6 +51,7 @@ extern "C" {
 #define CAS_ADM_CMD_MATRIX_MAP_ROUTINGS_V5 0x00010325u
 #define CAS_ADM_CMD_DEVICE_OPEN_V5         0x00010326u
 #define CAS_ADM_CMD_DEVICE_CLOSE_V5        0x00010327u
+#define CAS_ADM_CMD_SET_PP_PARAMS_V5       0x00010328u
 #define CAS_ADM_CMDRSP_DEVICE_OPEN_V5      0x00010329u
 #define CAS_ADM_CMD_DEVICE_OPEN_V8         0x0001036au
 #define CAS_ADM_CMDRSP_DEVICE_OPEN_V8      0x0001036bu
@@ -64,12 +66,18 @@ extern "C" {
 #define CAS_ASM_CMD_SHARED_MEM_UNMAP       0x00010d94u
 #define CAS_ASM_DATA_CMD_MEDIA_FMT_V2      0x00010d98u
 #define CAS_ASM_DATA_EVENT_WRITE_DONE_V2   0x00010d99u
+#define CAS_ASM_STREAM_CMD_SET_PP_PARAMS_V2 0x00010da1u
 #define CAS_ASM_MEDIA_FMT_PCM_V2           0x00010da5u
 #define CAS_ASM_SESSION_CMD_RUN_V2         0x00010daau
 #define CAS_ASM_DATA_CMD_WRITE_V2          0x00010dabu
 #define CAS_ASM_STREAM_CMD_OPEN_WRITE_V3   0x00010db3u
 #define CAS_ASM_TOPOLOGY_DEFAULT           0x00010be4u
 #define CAS_ASM_SHMEM8_4K_POOL             3u
+
+/* Volume control PP module/param shared by Q6ASM and Q6ADM (audio_q6.ko q6asm_set_volume / adm_set_volume). */
+#define CAS_AUDPROC_MODULE_ID_VOL_CTRL     0x00010bfeu
+#define CAS_AUDPROC_PARAM_ID_MASTER_GAIN   0x00010bffu
+#define CAS_VOL_UNITY_GAIN                 0x2000u /* Q13 unity (0 dB) */
 
 typedef struct {
     uint16_t hdr_field;
@@ -99,14 +107,20 @@ uint32_t cas_apr_afe_set_clock(uint8_t *buf, uint32_t cap, uint32_t token, uint3
 uint32_t cas_apr_afe_set_i2s(uint8_t *buf, uint32_t cap, uint32_t token, uint16_t port_id, uint32_t sample_rate,
                              uint16_t bit_width, uint16_t line_mode, uint16_t channel_mode, uint16_t ws_src);
 uint32_t cas_apr_afe_port_cmd(uint8_t *buf, uint32_t cap, uint32_t token, uint32_t opcode, uint16_t port_id);
+uint32_t cas_apr_afe_dtmf_ctl(uint8_t *buf, uint32_t cap, uint32_t token, uint16_t port_id,
+                              int64_t duration_ms, uint16_t high_hz, uint16_t low_hz, uint16_t gain_q13);
 uint32_t cas_apr_adm_open_v5(uint8_t *buf, uint32_t cap, uint32_t token, uint16_t port_id, uint32_t sample_rate,
                              uint16_t channels, uint16_t bit_width, uint32_t topology_id);
 uint32_t cas_apr_adm_open_v8(uint8_t *buf, uint32_t cap, uint32_t token, uint16_t port_id, uint32_t sample_rate,
                              uint16_t channels, uint16_t bit_width, uint32_t topology_id);
+uint32_t cas_apr_adm_set_volume(uint8_t *buf, uint32_t cap, uint32_t token, uint16_t port_id, uint16_t copp_id,
+                                uint16_t gain_q13);
 uint32_t cas_apr_adm_close(uint8_t *buf, uint32_t cap, uint32_t token, uint16_t port_id, uint16_t copp_id);
 uint32_t cas_apr_adm_matrix_map(uint8_t *buf, uint32_t cap, uint32_t token, uint16_t session_id, uint16_t copp_id);
 uint32_t cas_apr_asm_open_write(uint8_t *buf, uint32_t cap, uint32_t token, uint8_t session_id, uint8_t stream_id,
                                 uint16_t bit_width);
+uint32_t cas_apr_asm_set_volume(uint8_t *buf, uint32_t cap, uint32_t token, uint8_t session_id, uint8_t stream_id,
+                                uint16_t gain_q13);
 uint32_t cas_apr_asm_mem_map(uint8_t *buf, uint32_t cap, uint8_t session_id, uint32_t addr_lsw, uint32_t addr_msw,
                              uint32_t size_bytes);
 uint32_t cas_apr_asm_mem_unmap(uint8_t *buf, uint32_t cap, uint8_t session_id, uint32_t mem_map_handle);

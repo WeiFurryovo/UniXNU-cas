@@ -130,6 +130,26 @@ uint32_t cas_apr_afe_port_cmd(uint8_t *buf, uint32_t cap, uint32_t token, uint32
     return size;
 }
 
+uint32_t cas_apr_afe_dtmf_ctl(uint8_t *buf, uint32_t cap, uint32_t token, uint16_t port_id,
+                              int64_t duration_ms, uint16_t high_hz, uint16_t low_hz, uint16_t gain_q13)
+{
+    /* AFE_PORTS_CMD_DTMF_CTL (0x10102, audio_q6.ko afe_dtmf_generate_rx 173f4..1743c):
+     * hdr(20) + duration_ms(8) + high_hz(2) + low_hz(2) + gain_q13(2) + num_ports(2) + port_id(2) + pad(2) = 40 B. */
+    const uint32_t size = 40u;
+    if (cap < size) return 0;
+    zero(buf, size);
+    fill_hdr(buf, (uint16_t)size, CAS_APR_SVC_AFE, 0, 0, token, CAS_AFE_PORTS_CMD_DTMF_CTL);
+    const uint64_t dur = (uint64_t)duration_ms;
+    put32(buf + 20, (uint32_t)(dur & 0xffffffffu));
+    put32(buf + 24, (uint32_t)(dur >> 32));
+    put16(buf + 28, high_hz);
+    put16(buf + 30, low_hz);
+    put16(buf + 32, gain_q13);
+    put16(buf + 34, 1u); /* num_ports */
+    put16(buf + 36, port_id);
+    return size;
+}
+
 uint32_t cas_apr_adm_open_v5(uint8_t *buf, uint32_t cap, uint32_t token, uint16_t port_id, uint32_t sample_rate,
                              uint16_t channels, uint16_t bit_width, uint32_t topology_id)
 {
@@ -175,6 +195,23 @@ uint32_t cas_apr_adm_open_v8(uint8_t *buf, uint32_t cap, uint32_t token, uint16_
     return size;
 }
 
+uint32_t cas_apr_adm_set_volume(uint8_t *buf, uint32_t cap, uint32_t token, uint16_t port_id, uint16_t copp_id,
+                                uint16_t gain_q13)
+{
+    /* ADM_CMD_SET_PP_PARAMS_V5 (0x10328, audio_q6.ko adm_set_volume + adm_set_pp_params):
+     * hdr(20) + in-band lsw/msw/handle(12) + payload_size(4) + param_data_v2(12) + master_gain(4) = 52 B. */
+    const uint32_t size = 52u;
+    if (cap < size) return 0;
+    zero(buf, size);
+    fill_hdr(buf, (uint16_t)size, CAS_APR_SVC_ADM, port_id, copp_id, token, CAS_ADM_CMD_SET_PP_PARAMS_V5);
+    put32(buf + 32, 16u); /* payload_size = 12 + 4 */
+    put32(buf + 36, CAS_AUDPROC_MODULE_ID_VOL_CTRL);
+    put32(buf + 40, CAS_AUDPROC_PARAM_ID_MASTER_GAIN);
+    put16(buf + 44, 4u);  /* param_size */
+    put16(buf + 48, gain_q13);
+    return size;
+}
+
 uint32_t cas_apr_adm_close(uint8_t *buf, uint32_t cap, uint32_t token, uint16_t port_id, uint16_t copp_id)
 {
     if (cap < CAS_APR_HDR_SIZE) return 0;
@@ -216,6 +253,24 @@ uint32_t cas_apr_asm_open_write(uint8_t *buf, uint32_t cap, uint32_t token, uint
     put16(buf + 26, bit_width);
     put32(buf + 28, CAS_ASM_TOPOLOGY_DEFAULT);
     put32(buf + 32, CAS_ASM_MEDIA_FMT_PCM_V2);
+    return size;
+}
+
+uint32_t cas_apr_asm_set_volume(uint8_t *buf, uint32_t cap, uint32_t token, uint8_t session_id, uint8_t stream_id,
+                                uint16_t gain_q13)
+{
+    /* ASM_STREAM_CMD_SET_PP_PARAMS_V2 (0x10da1, audio_q6.ko q6asm_set_volume + q6asm_set_pp_params):
+     * hdr(20) + in-band lsw/msw/handle(12) + payload_size(4) + param_data_v2(12) + master_gain(4) = 52 B. */
+    const uint32_t size = 52u;
+    if (cap < size) return 0;
+    zero(buf, size);
+    const uint16_t port = asm_port(session_id, stream_id);
+    fill_hdr(buf, (uint16_t)size, CAS_APR_SVC_ASM, port, port, token, CAS_ASM_STREAM_CMD_SET_PP_PARAMS_V2);
+    put32(buf + 32, 16u); /* payload_size = 12 + 4 */
+    put32(buf + 36, CAS_AUDPROC_MODULE_ID_VOL_CTRL);
+    put32(buf + 40, CAS_AUDPROC_PARAM_ID_MASTER_GAIN);
+    put16(buf + 44, 4u);  /* param_size */
+    put16(buf + 48, gain_q13);
     return size;
 }
 
