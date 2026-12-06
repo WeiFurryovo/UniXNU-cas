@@ -93,6 +93,20 @@ uint32_t cas_apr_afe_set_clock(uint8_t *buf, uint32_t cap, uint32_t token, uint3
     return size;
 }
 
+uint32_t cas_apr_afe_lpass_hw_vote(uint8_t *buf, uint32_t cap, uint32_t token, uint32_t hw_block_id, const char *client_name)
+{
+    /* AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST (0x100f4): hdr(20) + hw_block_id(4) + client_name[8](8) = 32 B. */
+    const uint32_t size = 32u;
+    if (cap < size) return 0;
+    zero(buf, size);
+    fill_hdr(buf, (uint16_t)size, CAS_APR_SVC_AFE, 0, 0, token, CAS_AFE_CMD_LPASS_HW_VOTE);
+    put32(buf + 20, hw_block_id);
+    if (client_name) {
+        for (uint32_t i = 0; i < 7u && client_name[i]; ++i) buf[24u + i] = (uint8_t)client_name[i];
+    }
+    return size;
+}
+
 uint32_t cas_apr_afe_set_i2s(uint8_t *buf, uint32_t cap, uint32_t token, uint16_t port_id, uint32_t sample_rate,
                              uint16_t bit_width, uint16_t line_mode, uint16_t channel_mode, uint16_t ws_src)
 {
@@ -117,6 +131,31 @@ uint32_t cas_apr_afe_set_i2s(uint8_t *buf, uint32_t cap, uint32_t token, uint16_
     put16(buf + 58, ws_src);
     put32(buf + 60, sample_rate);
     put16(buf + 64, 0u);          /* data_format = linear PCM */
+    return size;
+}
+
+uint32_t cas_apr_afe_set_cdc_dma(uint8_t *buf, uint32_t cap, uint32_t token, uint16_t port_id, uint32_t sample_rate,
+                                 uint16_t bit_width, uint16_t channels, uint16_t active_mask)
+{
+    /* AFE_PORT_CMD_SET_PARAM_V2 (0x100ef) with AFE_PARAM_ID_CODEC_DMA_CONFIG (0x102b8). */
+    const uint32_t param_bytes = CAS_AFE_I2S_CFG_UNION_BYTES;
+    const uint32_t payload_bytes = 12u + param_bytes;
+    const uint32_t size = 36u + payload_bytes;
+    if (cap < size) return 0;
+    zero(buf, size);
+    fill_hdr(buf, (uint16_t)size, CAS_APR_SVC_AFE, 0, 0, token, CAS_AFE_PORT_CMD_SET_PARAM_V2);
+    put16(buf + 20, port_id);
+    put16(buf + 22, (uint16_t)payload_bytes);
+    put32(buf + 36, CAS_AFE_MODULE_AUDIO_DEV_INTF);
+    put32(buf + 40, CAS_AFE_PARAM_ID_CDC_DMA_CONFIG);
+    put16(buf + 44, (uint16_t)param_bytes);
+    /* struct afe_param_id_cdc_dma_cfg at buf + 48 */
+    put32(buf + 48, 1u);          /* cdc_dma_cfg_minor_version */
+    put32(buf + 52, sample_rate);
+    put16(buf + 56, bit_width);
+    put16(buf + 58, 0u);          /* data_format = linear PCM */
+    put16(buf + 60, channels);
+    put16(buf + 62, active_mask ? active_mask : (uint16_t)((1u << channels) - 1u));
     return size;
 }
 
@@ -150,24 +189,40 @@ uint32_t cas_apr_afe_dtmf_ctl(uint8_t *buf, uint32_t cap, uint32_t token, uint16
     return size;
 }
 
-uint32_t cas_apr_adm_open_v5(uint8_t *buf, uint32_t cap, uint32_t token, uint16_t port_id, uint32_t sample_rate,
-                             uint16_t channels, uint16_t bit_width, uint32_t topology_id)
+static uint32_t adm_open_v5_dir(uint8_t *buf, uint32_t cap, uint32_t token, uint16_t mode, uint16_t port_id,
+                                uint32_t sample_rate, uint16_t channels, uint16_t bit_width, uint32_t topology_id)
 {
     const uint32_t size = 48u;
     if (cap < size) return 0;
     zero(buf, size);
     fill_hdr(buf, (uint16_t)size, CAS_APR_SVC_ADM, port_id, port_id, token, CAS_ADM_CMD_DEVICE_OPEN_V5);
     put16(buf + 20, 0u); /* flags */
-    put16(buf + 22, CAS_ADM_MODE_RX);
+    put16(buf + 22, mode);
     put16(buf + 24, port_id);
     put16(buf + 26, 0xffffu);
     put32(buf + 28, topology_id);
     put16(buf + 32, channels);
     put16(buf + 34, bit_width);
     put32(buf + 36, sample_rate);
-    buf[40] = 1u; /* PCM_CHANNEL_FL */
-    buf[41] = channels >= 2u ? 2u : 0u; /* PCM_CHANNEL_FR */
+    if (channels == 1u) {
+        buf[40] = 4u; /* PCM_CHANNEL_FC */
+    } else {
+        buf[40] = 1u; /* PCM_CHANNEL_FL */
+        buf[41] = channels >= 2u ? 2u : 0u; /* PCM_CHANNEL_FR */
+    }
     return size;
+}
+
+uint32_t cas_apr_adm_open_v5(uint8_t *buf, uint32_t cap, uint32_t token, uint16_t port_id, uint32_t sample_rate,
+                             uint16_t channels, uint16_t bit_width, uint32_t topology_id)
+{
+    return adm_open_v5_dir(buf, cap, token, CAS_ADM_MODE_RX, port_id, sample_rate, channels, bit_width, topology_id);
+}
+
+uint32_t cas_apr_adm_open_tx_v5(uint8_t *buf, uint32_t cap, uint32_t token, uint16_t port_id, uint32_t sample_rate,
+                                uint16_t channels, uint16_t bit_width, uint32_t topology_id)
+{
+    return adm_open_v5_dir(buf, cap, token, CAS_ADM_MODE_TX, port_id, sample_rate, channels, bit_width, topology_id);
 }
 
 uint32_t cas_apr_adm_open_v8(uint8_t *buf, uint32_t cap, uint32_t token, uint16_t port_id, uint32_t sample_rate,
@@ -220,19 +275,24 @@ uint32_t cas_apr_adm_close(uint8_t *buf, uint32_t cap, uint32_t token, uint16_t 
     return CAS_APR_HDR_SIZE;
 }
 
-uint32_t cas_apr_adm_matrix_map(uint8_t *buf, uint32_t cap, uint32_t token, uint16_t session_id, uint16_t copp_id)
+uint32_t cas_apr_adm_matrix_map_dir(uint8_t *buf, uint32_t cap, uint32_t token, uint32_t matrix_id, uint16_t session_id, uint16_t copp_id)
 {
     /* ADM_CMD_MATRIX_MAP_ROUTINGS_V5 (audio_q6.ko adm_matrix_map): 36 B for 1 session, 1 COPP. */
     const uint32_t size = 36u;
     if (cap < size) return 0;
     zero(buf, size);
     fill_hdr(buf, (uint16_t)size, CAS_APR_SVC_ADM, 0, 0, token, CAS_ADM_CMD_MATRIX_MAP_ROUTINGS_V5);
-    put32(buf + 20, CAS_ADM_MATRIX_AUDIO_RX);
+    put32(buf + 20, matrix_id);
     put32(buf + 24, 1u); /* num_sessions */
     put16(buf + 28, session_id);
     put16(buf + 30, 1u); /* num_copps */
     put16(buf + 32, copp_id);
     return size;
+}
+
+uint32_t cas_apr_adm_matrix_map(uint8_t *buf, uint32_t cap, uint32_t token, uint16_t session_id, uint16_t copp_id)
+{
+    return cas_apr_adm_matrix_map_dir(buf, cap, token, CAS_ADM_MATRIX_AUDIO_RX, session_id, copp_id);
 }
 
 static uint16_t asm_port(uint8_t session_id, uint8_t stream_id)
@@ -256,6 +316,24 @@ uint32_t cas_apr_asm_open_write(uint8_t *buf, uint32_t cap, uint32_t token, uint
     return size;
 }
 
+uint32_t cas_apr_asm_open_read(uint8_t *buf, uint32_t cap, uint32_t token, uint8_t session_id, uint8_t stream_id,
+                               uint16_t bit_width)
+{
+    /* ASM_STREAM_CMD_OPEN_READ_V3 (0x10db4): hdr(20) + mode_flags(4) + src_ep(4) + preproc(4) + enc_cfg(4) + bps(2) + res(2) = 40 B. */
+    const uint32_t size = 40u;
+    if (cap < size) return 0;
+    zero(buf, size);
+    const uint16_t port = asm_port(session_id, stream_id);
+    fill_hdr(buf, (uint16_t)size, CAS_APR_SVC_ASM, port, port, token, CAS_ASM_STREAM_CMD_OPEN_READ_V3);
+    put32(buf + 20, 0u); /* mode_flags = legacy */
+    put32(buf + 24, 0u); /* src_endpointype = DEVICE_MATRIX */
+    put32(buf + 28, CAS_ASM_TOPOLOGY_NONE);
+    put32(buf + 32, CAS_ASM_MEDIA_FMT_PCM_V2);
+    put16(buf + 36, bit_width);
+    put16(buf + 38, 0u);
+    return size;
+}
+
 uint32_t cas_apr_asm_set_volume(uint8_t *buf, uint32_t cap, uint32_t token, uint8_t session_id, uint8_t stream_id,
                                 uint16_t gain_q13)
 {
@@ -274,14 +352,15 @@ uint32_t cas_apr_asm_set_volume(uint8_t *buf, uint32_t cap, uint32_t token, uint
     return size;
 }
 
-uint32_t cas_apr_asm_mem_map(uint8_t *buf, uint32_t cap, uint8_t session_id, uint32_t addr_lsw, uint32_t addr_msw,
-                             uint32_t size_bytes)
+uint32_t cas_apr_asm_mem_map_dir(uint8_t *buf, uint32_t cap, uint8_t session_id, uint8_t dir, uint32_t addr_lsw, uint32_t addr_msw,
+                                 uint32_t size_bytes)
 {
-    /* Sent to ASM service port 0 with token = (session_id << 8) for playback dir=0. */
+    /* Sent to ASM service port 0 with token = (session_id << 8) | (dir & 1). */
     const uint32_t size = 40u;
     if (cap < size) return 0;
     zero(buf, size);
-    fill_hdr(buf, (uint16_t)size, CAS_APR_SVC_ASM, 0, 0, (uint32_t)session_id << 8, CAS_ASM_CMD_SHARED_MEM_MAP_REGIONS);
+    const uint32_t token = ((uint32_t)session_id << 8) | (dir & 1u);
+    fill_hdr(buf, (uint16_t)size, CAS_APR_SVC_ASM, 0, 0, token, CAS_ASM_CMD_SHARED_MEM_MAP_REGIONS);
     put16(buf + 20, CAS_ASM_SHMEM8_4K_POOL);
     put16(buf + 22, 1u); /* num_regions */
     put32(buf + 24, 0u); /* property_flag = physical */
@@ -291,14 +370,26 @@ uint32_t cas_apr_asm_mem_map(uint8_t *buf, uint32_t cap, uint8_t session_id, uin
     return size;
 }
 
-uint32_t cas_apr_asm_mem_unmap(uint8_t *buf, uint32_t cap, uint8_t session_id, uint32_t mem_map_handle)
+uint32_t cas_apr_asm_mem_map(uint8_t *buf, uint32_t cap, uint8_t session_id, uint32_t addr_lsw, uint32_t addr_msw,
+                             uint32_t size_bytes)
+{
+    return cas_apr_asm_mem_map_dir(buf, cap, session_id, 0u, addr_lsw, addr_msw, size_bytes);
+}
+
+uint32_t cas_apr_asm_mem_unmap_dir(uint8_t *buf, uint32_t cap, uint8_t session_id, uint8_t dir, uint32_t mem_map_handle)
 {
     const uint32_t size = 24u;
     if (cap < size) return 0;
     zero(buf, size);
-    fill_hdr(buf, (uint16_t)size, CAS_APR_SVC_ASM, 0, 0, (uint32_t)session_id << 8, CAS_ASM_CMD_SHARED_MEM_UNMAP);
+    const uint32_t token = ((uint32_t)session_id << 8) | (dir & 1u);
+    fill_hdr(buf, (uint16_t)size, CAS_APR_SVC_ASM, 0, 0, token, CAS_ASM_CMD_SHARED_MEM_UNMAP);
     put32(buf + 20, mem_map_handle);
     return size;
+}
+
+uint32_t cas_apr_asm_mem_unmap(uint8_t *buf, uint32_t cap, uint8_t session_id, uint32_t mem_map_handle)
+{
+    return cas_apr_asm_mem_unmap_dir(buf, cap, session_id, 0u, mem_map_handle);
 }
 
 uint32_t cas_apr_asm_media_fmt_pcm(uint8_t *buf, uint32_t cap, uint32_t token, uint8_t session_id, uint8_t stream_id,
@@ -316,6 +407,33 @@ uint32_t cas_apr_asm_media_fmt_pcm(uint8_t *buf, uint32_t cap, uint32_t token, u
     put16(buf + 32, 1u);  /* is_signed */
     buf[36] = 1u; /* FL */
     buf[37] = channels >= 2u ? 2u : 0u; /* FR */
+    return size;
+}
+
+uint32_t cas_apr_asm_enc_cfg_pcm(uint8_t *buf, uint32_t cap, uint32_t token, uint8_t session_id, uint8_t stream_id,
+                                 uint32_t sample_rate, uint16_t channels, uint16_t bit_width)
+{
+    /* ASM_STREAM_CMD_SET_ENCDEC_PARAM (0x10c10) + ASM_PARAM_ID_ENCDEC_ENC_CFG_BLK_V2 (0x10da3) = 56 B. */
+    const uint32_t size = 56u;
+    if (cap < size) return 0;
+    zero(buf, size);
+    const uint16_t port = asm_port(session_id, stream_id);
+    fill_hdr(buf, (uint16_t)size, CAS_APR_SVC_ASM, port, port, token, CAS_ASM_STREAM_CMD_SET_ENCDEC_PARAM);
+    put32(buf + 20, CAS_ASM_PARAM_ID_ENCDEC_ENC_CFG_BLK_V2);
+    put32(buf + 24, 28u); /* param_size = 8 (encblk) + 20 (pcm cfg) */
+    put32(buf + 28, 0u);  /* frames_per_buf */
+    put32(buf + 32, 20u); /* enc_cfg_blk_size */
+    put16(buf + 36, channels);
+    put16(buf + 38, bit_width);
+    put32(buf + 40, sample_rate);
+    put16(buf + 44, 1u);  /* is_signed */
+    put16(buf + 46, 0u);  /* reserved */
+    if (channels == 1u) {
+        buf[48] = 4u; /* PCM_CHANNEL_FC */
+    } else {
+        buf[48] = 1u; /* PCM_CHANNEL_FL */
+        buf[49] = channels >= 2u ? 2u : 0u; /* PCM_CHANNEL_FR */
+    }
     return size;
 }
 
@@ -353,5 +471,22 @@ uint32_t cas_apr_asm_write(uint8_t *buf, uint32_t cap, uint32_t token, uint8_t s
     put32(buf + 32, size_bytes);
     put32(buf + 36, seq_id);
     /* timestamp_lsw=0, timestamp_msw=0, flags=0 (no timestamp) */
+    return size;
+}
+
+uint32_t cas_apr_asm_read(uint8_t *buf, uint32_t cap, uint32_t token, uint8_t session_id, uint8_t stream_id,
+                          uint32_t addr_lsw, uint32_t addr_msw, uint32_t mem_map_handle, uint32_t size_bytes, uint32_t seq_id)
+{
+    /* ASM_DATA_CMD_READ_V2 (0x10dac): hdr(20) + addr_lsw(4) + addr_msw(4) + mem_map_handle(4) + buf_size(4) + seq_id(4) = 40 B. */
+    const uint32_t size = 40u;
+    if (cap < size) return 0;
+    zero(buf, size);
+    const uint16_t port = asm_port(session_id, stream_id);
+    fill_hdr(buf, (uint16_t)size, CAS_APR_SVC_ASM, port, port, token, CAS_ASM_DATA_CMD_READ_V2);
+    put32(buf + 20, addr_lsw);
+    put32(buf + 24, addr_msw);
+    put32(buf + 28, mem_map_handle);
+    put32(buf + 32, size_bytes);
+    put32(buf + 36, seq_id);
     return size;
 }

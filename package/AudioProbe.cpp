@@ -21,6 +21,9 @@
 //   cas-audio-openloop=0|1   CS35L41 PLL_CLK_CTRL bit 16 (default 1 = stock audio_cs35l41.ko behavior)
 //   cas-audio-dtmf=<ms>      also play a quiet 660 Hz Q6AFE DTMF chirp after the ASM tone (0 = off, clamped to 100..600)
 //   cas-audio-diag=1         print the amps' interrupt status, the programmed registers and the MI2S pin mux each step
+//   cas-mic=1                Stage 3: WCD938x SoundWire mic bring-up + capture self-test only (logs, no CoreAudio input)
+//   cas-mic=2                Stage 3: self-test, then publish the main mic (AMIC1/ADC1, TX_CDC_DMA_TX_3) as CoreAudio input
+//   cas-mic-gain=<0..20>     WCD938x ADC1 analog gain (default 18)
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -53,31 +56,45 @@ namespace {
 
 constexpr uint64_t kSmmuBase = 0x15000000ULL;
 constexpr uint64_t kTlmmWest = 0x0f100000ULL;
+constexpr uint64_t kTlmmSouth = 0x0f500000ULL;
 constexpr uint64_t kTlmmNorth = 0x0f900000ULL;
+constexpr uint64_t kTxMacroBase = 0x03220000ULL;
+constexpr uint64_t kSwrTxBase = 0x03230000ULL;
+constexpr uint64_t kVaMacroBase = 0x03370000ULL;
+constexpr uint64_t kLpassTlmmBase = 0x033c0000ULL;
+constexpr uint64_t kLpassSlewBase = 0x0355a000ULL;
 constexpr uint64_t kDmaBufPa = 0xd0000000ULL;
 constexpr uint32_t kDmaBufBytes = 64u * 1024u;
+constexpr uint32_t kPlayBufBytes = 32u * 1024u;
+constexpr uint32_t kCapBufOff = 32u * 1024u;
+constexpr uint64_t kCapBufPa = kDmaBufPa + kCapBufOff;
+constexpr uint32_t kCapBufBytes = 32u * 1024u;
 constexpr uint16_t kAudioStreamId = 0x1801u;
 /* ADSP SMMU encoding (verified against stock msm_audio_ion_dma_map and UniXNU-sheng):
  * the DSP packs the audio SMMU context index (stream_id & 0xf = 1) into the upper 32 bits of shared-memory addresses. */
 constexpr uint32_t kDmaBufMsw = kAudioStreamId & 0xfu;
 
 constexpr unsigned kPinSck = 133, kPinSd0 = 134, kPinWs = 135, kPinSd1 = 137; // TLMM west (0x0f100000)
+constexpr unsigned kPinWcdReset = 32;                                         // TLMM south (0x0f500000)
 constexpr unsigned kPinReset = 114, kPinSda = 119, kPinScl = 120;             // TLMM north (0x0f900000)
 constexpr uint32_t kFuncMask = 0x3cu, kPullMask = 0x3u, kDriveMask = 0x1c0u, kOe = 1u << 9, kOut = 1u << 1, kIn = 1u << 0;
 constexpr unsigned kI2cHalfUs = 10;
 
 constexpr uint32_t kSampleRate = 48000u;
 constexpr uint16_t kChannels = 2u;
+constexpr uint16_t kCapChannels = SHENG_AUDIO_IN_CHANNELS;                    // 1 (mono)
 constexpr uint16_t kBitWidth = 16u;
 constexpr uint32_t kPeriodFrames = 480u;                                      // 10 ms at 48 kHz
 constexpr uint32_t kPeriodBytes = kPeriodFrames * kChannels * 2u;             // 1920 B
+constexpr uint32_t kCapPeriodBytes = kPeriodFrames * kCapChannels * 2u;       // 960 B
 constexpr uint32_t kSlotStride = 4096u;                                       // 4 KiB-aligned period slots
-constexpr uint32_t kSlots = 8u;                                               // 8 * 4 KiB = 32 KiB <= 64 KiB DMA buffer
+constexpr uint32_t kSlots = 8u;                                               // 8 * 4 KiB = 32 KiB per direction
 constexpr uint32_t kInFlight = 4u;                                            // 4 queued in DSP, 4 free guard slots
 constexpr uint8_t kAsmSession = 1u, kAsmStream = 1u;
+constexpr uint8_t kCapAsmSession = 2u, kCapAsmStream = 1u;
 
-constexpr uint32_t kAprIntentSize = 512u, kAprIntentCount = 16u;
-constexpr uint32_t kRxRing = 16u, kRxMaxBytes = 512u;
+constexpr uint32_t kAprIntentSize = 512u, kAprIntentCount = 24u;
+constexpr uint32_t kRxRing = 32u, kRxMaxBytes = 512u;
 constexpr uint32_t kRingFrames = SHENG_AUDIO_RING_FRAMES;
 constexpr uint32_t kLeadFrames = SHENG_AUDIO_DEFAULT_LEAD_FRAMES;             // 300 ms: headroom for late CoreAudio IO cycles
 constexpr uint32_t kKeepMs = 5000u;
@@ -172,6 +189,28 @@ struct HalService {
     uint32_t starts, stops, resyncs, ampPollIdx;
 } gSvc;
 
+// Stage 3 Microphone capture state (cas-mic=1: bring-up + self-test, cas-mic=2: + CoreAudio HAL input)
+struct MicState {
+    Window resetW, lpiW, slewW, vaW, txW, swrW;
+    uint32_t mode, gain, micCh;
+    uint32_t voteMacro, voteDcodec;
+    uint8_t swrId, swrDev;
+    uint32_t swrReadErrs;
+    bool hwReady, disabled;
+    bool running, afeStarted, admOpened, asmOpened, asmMapped;
+    uint16_t coppId;
+    uint32_t memHandle;
+    uint32_t inFlight, seqId, readDoneCount, readDoneErr, shortReads;
+    bool readDoneLogged;
+    uint64_t pos, done, stopAsked, lastDoneMs;
+    int64_t baseGap, driftMin, driftMax;
+    uint32_t starts, stops, resyncs, peak, nonzero, failCount;
+} gMic;
+
+const Window *gActiveDmaW;
+void handleHalWriteDone(const Window &dmaW);
+void handleHalReadDone(const CasAprPacket &rsp, const Window &dmaW);
+
 uint64_t nowMs() {
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
@@ -258,6 +297,17 @@ bool waitAprRsp(uint32_t wantOpcode, uint32_t cmdOpcode, uint32_t timeoutMs, RxS
                     }
                 }
                 if (wantOpcode == CAS_ASM_DATA_EVENT_WRITE_DONE_V2) return true;
+                if (gSvc.running && gActiveDmaW) handleHalWriteDone(*gActiveDmaW);
+                continue;
+            }
+            if (outPkt.opcode == CAS_ASM_DATA_EVENT_READ_DONE_V2) {
+                gMic.readDoneCount++;
+                if (outPkt.payload_size >= 4u) {
+                    const uint32_t st = cas_apr_le32(outPkt.payload + 0);
+                    if (st) gMic.readDoneErr = st;
+                }
+                if (wantOpcode == CAS_ASM_DATA_EVENT_READ_DONE_V2) return true;
+                if (gMic.running && gActiveDmaW) handleHalReadDone(outPkt, *gActiveDmaW);
                 continue;
             }
             if (outPkt.opcode == wantOpcode) {
@@ -947,7 +997,7 @@ bool startDspOutput(const Window &dmaW, uint16_t i2sLine, bool ampsReady) {
         len = cas_apr_asm_set_volume(pkt, sizeof pkt, gToken++, kAsmSession, kAsmStream, CAS_VOL_UNITY_GAIN);
         sendBasicCmd("hal-asm-vol", pkt, len, CAS_ASM_STREAM_CMD_SET_PP_PARAMS_V2);
 
-        len = cas_apr_asm_mem_map(pkt, sizeof pkt, kAsmSession, (uint32_t)kDmaBufPa, kDmaBufMsw, kDmaBufBytes);
+        len = cas_apr_asm_mem_map(pkt, sizeof pkt, kAsmSession, (uint32_t)kDmaBufPa, kDmaBufMsw, kPlayBufBytes);
         {
             uint32_t errSt = 0xffffffffu;
             if (!sendApr(pkt, len) || !waitAprRsp(CAS_ASM_CMDRSP_SHARED_MEM_MAP, CAS_ASM_CMD_SHARED_MEM_MAP_REGIONS, 2000u, slot, rsp, &errSt) ||
@@ -1000,10 +1050,13 @@ bool startDspOutput(const Window &dmaW, uint16_t i2sLine, bool ampsReady) {
         return false;
     }
 
-    // Drain any prime WRITE_DONE_V2 events already queued while amps powered up
+    // Drain any prime WRITE_DONE_V2 events already queued while amps powered up (keep active mic capture flowing)
     while (popRx(slot)) {
-        if (cas_apr_parse(slot.data, slot.length, &rsp) == 0 && rsp.opcode == CAS_ASM_DATA_EVENT_WRITE_DONE_V2) {
+        if (cas_apr_parse(slot.data, slot.length, &rsp) != 0) continue;
+        if (rsp.opcode == CAS_ASM_DATA_EVENT_WRITE_DONE_V2) {
             gWriteDoneCount++;
+        } else if (rsp.opcode == CAS_ASM_DATA_EVENT_READ_DONE_V2 && gMic.running) {
+            handleHalReadDone(rsp, dmaW);
         }
     }
     gSvc.inFlight = gWriteDoneCount < kInFlight ? (kInFlight - gWriteDoneCount) : 0u;
@@ -1023,14 +1076,520 @@ bool startDspOutput(const Window &dmaW, uint16_t i2sLine, bool ampsReady) {
     return true;
 }
 
+// ---- Stage 3 Microphone bring-up & capture (WCD938x over SoundWire v1.5.1 + TX_CDC_DMA_TX_3) ----
+uint32_t swrPack(uint8_t data, uint8_t dev, uint8_t id, uint16_t reg) {
+    return (uint32_t)reg | ((uint32_t)id << 16) | ((uint32_t)dev << 20) | ((uint32_t)data << 24);
+}
+uint8_t swrNextId() {
+    gMic.swrId = gMic.swrId < 14u ? (uint8_t)(gMic.swrId + 1u) : 0u;
+    return gMic.swrId;
+}
+bool swrWrite(uint8_t dev, uint16_t reg, uint8_t value) {
+    for (unsigned i = 0; i < 100u && ((rd32(gMic.swrW, 0x30cu) >> 8) & 0x1fu) >= 8u; ++i) IODelay(50);
+    wr32(gMic.swrW, 0x300u, swrPack(value, dev, swrNextId(), reg));
+    return true;
+}
+bool swrRead(uint8_t dev, uint16_t reg, uint8_t *value) {
+    for (unsigned i = 0; i < 100u && ((rd32(gMic.swrW, 0x30cu) >> 8) & 0x1fu) >= 8u; ++i) IODelay(50);
+    const uint8_t id = swrNextId();
+    wr32(gMic.swrW, 0x304u, swrPack(1u, dev, id, reg));
+    for (unsigned i = 0; i < 200u; ++i) {
+        if ((rd32(gMic.swrW, 0x30cu) >> 16) & 0x1fu) {
+            const uint32_t v = rd32(gMic.swrW, 0x318u);
+            if (((v >> 8) & 0xfu) == id) {*value = (uint8_t)(v & 0xffu); return true;}
+            wr32(gMic.swrW, 0x308u, 1u); // flush stale FIFO entry
+            break;
+        }
+        IODelay(50);
+    }
+    gMic.swrReadErrs++;
+    return false;
+}
+bool swrUpdate(uint8_t dev, uint16_t reg, uint8_t mask, uint8_t value) {
+    uint8_t v = 0;
+    if (!swrRead(dev, reg, &v)) return false;
+    return swrWrite(dev, reg, (uint8_t)((v & ~mask) | (value & mask)));
+}
+
+bool askCapPeriod() {
+    const uint32_t s = gMic.seqId % kSlots;
+    const uint32_t off = s * kSlotStride;
+    uint8_t pkt[64];
+    const uint32_t len = cas_apr_asm_read(pkt, sizeof pkt, s, kCapAsmSession, kCapAsmStream,
+                                          (uint32_t)(kCapBufPa + off), kDmaBufMsw, gMic.memHandle, kCapPeriodBytes, gMic.seqId);
+    if (!sendApr(pkt, len)) return false;
+    gMic.seqId++;
+    gMic.inFlight++;
+    return true;
+}
+
+void syncCapture() {
+    if (!gSvc.ctl) return;
+    const int64_t gap = (int64_t)framesNow() - (int64_t)gMic.pos;
+    if (gMic.done < 2u * kInFlight) return;
+    if (gMic.done == 2u * kInFlight) {gMic.baseGap = gap; return;}
+    const int64_t drift = gap - gMic.baseGap;
+    if (drift < gMic.driftMin) gMic.driftMin = drift;
+    if (drift > gMic.driftMax) gMic.driftMax = drift;
+    if (drift > kDriftLimit || drift < -kDriftLimit) {
+        gMic.pos = (uint64_t)((int64_t)gMic.pos + drift);
+        gMic.resyncs++;
+    }
+}
+
+void stopDspInput(const char *reason, bool selftest = false) {
+    uint8_t pkt[256];
+    const uint64_t capFrames = (!selftest && gSvc.ctl) ? gSvc.ctl->in_frames : 0ULL;
+    gMic.running = false;
+    if (gMic.asmOpened) {
+        const uint32_t len = cas_apr_asm_close(pkt, sizeof pkt, gToken++, kCapAsmSession, kCapAsmStream);
+        sendBasicCmd("mic-asm-close", pkt, len, CAS_ASM_STREAM_CMD_CLOSE, 1000u);
+        gMic.asmOpened = false;
+    }
+    if (gMic.asmMapped) {
+        const uint32_t len = cas_apr_asm_mem_unmap_dir(pkt, sizeof pkt, kCapAsmSession, 1u, gMic.memHandle);
+        sendBasicCmd("mic-asm-unmap", pkt, len, CAS_ASM_CMD_SHARED_MEM_UNMAP, 1000u);
+        gMic.asmMapped = false;
+        gMic.memHandle = 0;
+    }
+    if (gMic.admOpened) {
+        const uint32_t len = cas_apr_adm_close(pkt, sizeof pkt, gToken++, CAS_AFE_PORT_TX_CODEC_DMA_TX_3, gMic.coppId);
+        sendBasicCmd("mic-adm-close", pkt, len, CAS_ADM_CMD_DEVICE_CLOSE_V5, 1000u);
+        gMic.admOpened = false;
+        gMic.coppId = 0xffffu;
+    }
+    if (gMic.afeStarted) {
+        const uint32_t len = cas_apr_afe_port_cmd(pkt, sizeof pkt, gToken++, CAS_AFE_PORT_CMD_DEVICE_STOP, CAS_AFE_PORT_TX_CODEC_DMA_TX_3);
+        sendBasicCmd("mic-afe-stop", pkt, len, CAS_AFE_PORT_CMD_DEVICE_STOP, 1000u);
+        gMic.afeStarted = false;
+    }
+    if (!selftest && gSvc.ctl) {
+        __atomic_and_fetch(&gSvc.ctl->state, ~ShengAudioInputRunning, __ATOMIC_ACQ_REL);
+        gMic.stops++;
+        const ShengAudioDiag *d = reinterpret_cast<const ShengAudioDiag *>(reinterpret_cast<const uint8_t *>(gSvc.ctl) + SHENG_AUDIO_DIAG_OFFSET);
+        say("mic stop (%s): #%u frames %llu peak %u nz %u short %u resync %u err %u miss %u behind %d..%d drift %lld..%lld",
+            reason, gMic.stops, (unsigned long long)capFrames, gMic.peak, gMic.nonzero, gMic.shortReads, gMic.resyncs,
+            gMic.readDoneErr, d->in_misses, d->behind_min, d->behind_max, (long long)gMic.driftMin, (long long)gMic.driftMax);
+    }
+}
+
+bool startDspInput(const Window &dmaW, bool selftest) {
+    if (gMic.running) return true;
+    uint8_t pkt[256];
+    RxSlot slot;
+    CasAprPacket rsp;
+    gMic.coppId = 0xffffu;
+    gMic.memHandle = 0;
+    gMic.afeStarted = gMic.admOpened = gMic.asmOpened = gMic.asmMapped = false;
+    gMic.inFlight = gMic.seqId = gMic.shortReads = gMic.readDoneErr = 0;
+
+    bool ok = false;
+    do {
+        uint32_t len = cas_apr_afe_set_cdc_dma(pkt, sizeof pkt, gToken++, CAS_AFE_PORT_TX_CODEC_DMA_TX_3,
+                                               kSampleRate, kBitWidth, kCapChannels, 1u);
+        if (!sendBasicCmd("mic-afe-cfg", pkt, len, CAS_AFE_PORT_CMD_SET_PARAM_V2)) break;
+
+        len = cas_apr_afe_port_cmd(pkt, sizeof pkt, gToken++, CAS_AFE_PORT_CMD_DEVICE_START, CAS_AFE_PORT_TX_CODEC_DMA_TX_3);
+        if (!sendBasicCmd("mic-afe-start", pkt, len, CAS_AFE_PORT_CMD_DEVICE_START)) break;
+        gMic.afeStarted = true;
+
+        const uint32_t topos[2] = {CAS_ADM_TOPOLOGY_NULL, CAS_ADM_TOPOLOGY_DEFAULT};
+        for (unsigned t = 0; t < 2u && !gMic.admOpened; ++t) {
+            len = cas_apr_adm_open_tx_v5(pkt, sizeof pkt, gToken++, CAS_AFE_PORT_TX_CODEC_DMA_TX_3,
+                                         kSampleRate, kCapChannels, kBitWidth, topos[t]);
+            uint32_t errSt = 0xffffffffu;
+            if (sendApr(pkt, len) && waitAprRsp(CAS_ADM_CMDRSP_DEVICE_OPEN_V5, CAS_ADM_CMD_DEVICE_OPEN_V5, 2000u, slot, rsp, &errSt) &&
+                rsp.payload_size >= 6u && cas_apr_le32(rsp.payload) == 0) {
+                gMic.coppId = cas_apr_le16(rsp.payload + 4);
+                gMic.admOpened = true;
+            } else {
+                say("mic-adm-open topo=%x fail (st=%u)", topos[t], errSt);
+            }
+        }
+        if (!gMic.admOpened) break;
+
+        len = cas_apr_asm_open_read(pkt, sizeof pkt, gToken++, kCapAsmSession, kCapAsmStream, kBitWidth);
+        if (!sendBasicCmd("mic-asm-open", pkt, len, CAS_ASM_STREAM_CMD_OPEN_READ_V3)) break;
+        gMic.asmOpened = true;
+
+        len = cas_apr_asm_mem_map_dir(pkt, sizeof pkt, kCapAsmSession, 1u, (uint32_t)kCapBufPa, kDmaBufMsw, kCapBufBytes);
+        {
+            uint32_t errSt = 0xffffffffu;
+            if (!sendApr(pkt, len) || !waitAprRsp(CAS_ASM_CMDRSP_SHARED_MEM_MAP, CAS_ASM_CMD_SHARED_MEM_MAP_REGIONS, 2000u, slot, rsp, &errSt) ||
+                rsp.payload_size < 4u) {
+                say("mic-asm-map fail (st=%u)", errSt);
+                break;
+            }
+            gMic.memHandle = cas_apr_le32(rsp.payload);
+            gMic.asmMapped = true;
+        }
+
+        len = cas_apr_asm_enc_cfg_pcm(pkt, sizeof pkt, gToken++, kCapAsmSession, kCapAsmStream, kSampleRate, kCapChannels, kBitWidth);
+        if (!sendBasicCmd("mic-asm-enc", pkt, len, CAS_ASM_STREAM_CMD_SET_ENCDEC_PARAM)) break;
+
+        len = cas_apr_adm_matrix_map_dir(pkt, sizeof pkt, gToken++, CAS_ADM_MATRIX_AUDIO_TX, kCapAsmSession, gMic.coppId);
+        if (!sendBasicCmd("mic-adm-map", pkt, len, CAS_ADM_CMD_MATRIX_MAP_ROUTINGS_V5)) break;
+
+        len = cas_apr_asm_run(pkt, sizeof pkt, gToken++, kCapAsmSession, kCapAsmStream);
+        if (!sendBasicCmd("mic-asm-run", pkt, len, CAS_ASM_SESSION_CMD_RUN_V2)) break;
+
+        memset(const_cast<uint8_t *>(dmaW.va + kCapBufOff), 0, kCapBufBytes);
+        cacheClean(dmaW.va + kCapBufOff, kCapBufBytes);
+        bool primeOk = true;
+        for (uint32_t s = 0; s < kInFlight; ++s) {
+            if (!askCapPeriod()) {primeOk = false; break;}
+        }
+        if (!primeOk) break;
+        ok = true;
+    } while (false);
+
+    if (!ok) {
+        stopDspInput("start-fail", selftest);
+        return false;
+    }
+
+    gMic.done = 0;
+    gMic.baseGap = 0;
+    gMic.driftMin = 0x7fffffff;
+    gMic.driftMax = -0x7fffffff;
+    gMic.peak = 0;
+    gMic.nonzero = 0;
+    gMic.lastDoneMs = nowMs();
+    gMic.running = true;
+    if (!selftest && gSvc.ctl && gSvc.in) {
+        memset(gSvc.in, 0, kRingFrames * kCapChannels * 2u);
+        gMic.pos = framesNow();
+        __atomic_store_n(&gSvc.ctl->in_written, gMic.pos, __ATOMIC_RELEASE);
+        gSvc.ctl->in_frames = 0;
+        __atomic_or_fetch(&gSvc.ctl->state, ShengAudioInputRunning, __ATOMIC_ACQ_REL);
+        gMic.starts++;
+        say("mic start #%u (copp=%u hdl=%x pos=%llu)", gMic.starts, gMic.coppId, gMic.memHandle, (unsigned long long)gMic.pos);
+    }
+    return true;
+}
+
+void handleHalWriteDone(const Window &dmaW) {
+    if (!gSvc.running) return;
+    gSvc.lastDoneMs = nowMs();
+    if (gSvc.inFlight) gSvc.inFlight--;
+    if (gSvc.primeRemain) {
+        gSvc.primeRemain--;
+    } else {
+        gSvc.done++;
+        gSvc.ctl->out_frames = (gSvc.done - gSvc.first) * kPeriodFrames;
+        syncPlayback();
+    }
+    while (gSvc.inFlight < kInFlight && submitRingPeriod(dmaW, gSvc.next)) gSvc.next++;
+}
+
+void handleHalReadDone(const CasAprPacket &rsp, const Window &dmaW) {
+    if (!gMic.running) return;
+    gMic.lastDoneMs = nowMs();
+    if (gMic.inFlight) gMic.inFlight--;
+    if (rsp.payload_size < 12u) {
+        while (gMic.inFlight < kInFlight && askCapPeriod()) {}
+        return;
+    }
+    const uint32_t st = cas_apr_le32(rsp.payload + 0);
+    const uint32_t lsw = cas_apr_le32(rsp.payload + 4);
+    const uint32_t sz = rsp.payload_size >= 20u ? cas_apr_le32(rsp.payload + 16) : 0u;
+    const uint32_t off = rsp.payload_size >= 24u ? cas_apr_le32(rsp.payload + 20) : 0u;
+    if (st) gMic.readDoneErr = st;
+    if (!gMic.readDoneLogged) {
+        gMic.readDoneLogged = true;
+        say("mic read_done[0]: st=%x lsw=%x msw=%x hdl=%x sz=%u off=%u tok=%u len=%u",
+            st, lsw, cas_apr_le32(rsp.payload + 8),
+            rsp.payload_size >= 16u ? cas_apr_le32(rsp.payload + 12) : 0u, sz, off, rsp.token, rsp.payload_size);
+    }
+    const uint32_t rel = lsw >= (uint32_t)kCapBufPa ? (lsw - (uint32_t)kCapBufPa) : (rsp.token % kSlots) * kSlotStride;
+    const uint32_t slot = (rel / kSlotStride) % kSlots;
+    const uint32_t byteOff = off < kCapPeriodBytes ? (off & ~1u) : 0u;
+    const uint32_t avail = kCapPeriodBytes - byteOff;
+    const uint32_t bytes = (sz && sz <= avail) ? (sz & ~1u) : avail;
+    const uint32_t count = bytes / 2u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    const int16_t *src = reinterpret_cast<const int16_t *>(const_cast<uint8_t *>(dmaW.va + kCapBufOff + slot * kSlotStride + byteOff));
+    if (gSvc.ctl && gSvc.in) {
+        syncCapture();
+        const uint64_t t = gMic.pos;
+        for (uint32_t i = 0; i < count; ++i) {
+            const int16_t s = src[i];
+            gSvc.in[(t + i) % kRingFrames] = s;
+            const uint32_t mag = (uint32_t)(s < 0 ? -(int32_t)s : (int32_t)s);
+            if (mag > gMic.peak) gMic.peak = mag;
+            if (mag) gMic.nonzero++;
+        }
+        gMic.pos = t + count;
+        __atomic_store_n(&gSvc.ctl->in_written, gMic.pos, __ATOMIC_RELEASE);
+        if (count < kPeriodFrames) gMic.shortReads++;
+        gMic.done++;
+        gSvc.ctl->in_frames = gSvc.ctl->in_frames + count;
+    }
+    while (gMic.inFlight < kInFlight && askCapPeriod()) {}
+}
+
+bool micBringUp(const Window &dmaW) {
+    const uint64_t t0 = nowMs();
+    uint8_t pkt[256];
+    RxSlot slot;
+    CasAprPacket rsp;
+
+    // 1. Q6AFE LPASS core HW votes (MUST succeed before touching any LPASS MMIO)
+    const uint32_t blocks[2] = {CAS_AFE_HW_BLOCK_MACRO, CAS_AFE_HW_BLOCK_DCODEC};
+    uint32_t *handles[2] = {&gMic.voteMacro, &gMic.voteDcodec};
+    for (unsigned i = 0; i < 2u; ++i) {
+        const uint32_t len = cas_apr_afe_lpass_hw_vote(pkt, sizeof pkt, gToken++, blocks[i], "cas-mic");
+        uint32_t errSt = 0xffffffffu;
+        if (!sendApr(pkt, len) || !waitAprRsp(CAS_AFE_CMDRSP_LPASS_HW_VOTE, CAS_AFE_CMD_LPASS_HW_VOTE, 2000u, slot, rsp, &errSt) ||
+            rsp.payload_size < 4u) {
+            say("mic: lpass hw vote blk=%u fail (st=%u)", blocks[i], errSt);
+            return false;
+        }
+        *handles[i] = cas_apr_le32(rsp.payload);
+    }
+    say("mic: lpass hw votes ok (macro=%x dcodec=%x)", gMic.voteMacro, gMic.voteDcodec);
+
+    // 2. Enable VA & TX macro clocks at 19.2 MHz (verified from live-fdt.dts)
+    const struct {uint32_t id; const char *name;} clks[4] = {
+        {CAS_AFE_CLK_ID_VA_CORE_MCLK, "va-mclk"},
+        {CAS_AFE_CLK_ID_VA_CORE_NPL,  "va-npl"},
+        {CAS_AFE_CLK_ID_TX_CORE_MCLK, "tx-mclk"},
+        {CAS_AFE_CLK_ID_TX_CORE_NPL,  "tx-npl"},
+    };
+    uint32_t clkMask = 0;
+    for (unsigned i = 0; i < 4u; ++i) {
+        const uint32_t len = cas_apr_afe_set_clock(pkt, sizeof pkt, gToken++, clks[i].id, 19200000u, 1u);
+        if (sendBasicCmd(clks[i].name, pkt, len, CAS_AFE_SVC_CMD_SET_PARAM)) clkMask |= 1u << i;
+    }
+    say("mic: lpass clks mask=0x%x", clkMask);
+    if ((clkMask & 0x5u) != 0x5u) {
+        say("mic: required VA/TX MCLK failed");
+        return false;
+    }
+
+    // 3. Release WCD938x reset (TLMM_SOUTH GPIO 32, active-low pulse)
+    if (!mapWin(gMic.resetW, kTlmmSouth + kPinWcdReset * 0x1000ULL, 0x1000)) {
+        say("mic: wcd reset gpio map fail");
+        return false;
+    }
+    wr32(gMic.resetW, 4u, 0u);
+    wr32(gMic.resetW, 0u, kOe | (7u << 6)); // GPIO output, 16 mA
+    IOSleep(20);
+    wr32(gMic.resetW, 4u, kOut);
+    IOSleep(20);
+
+    // 4. LPASS LPI pinctrl for swr_tx_clk/data1/data2 (pins 0, 1, 2) + slew rate
+    if (!mapWin(gMic.lpiW, kLpassTlmmBase, 0x4000) || !mapWin(gMic.slewW, kLpassSlewBase, 0x1000)) {
+        say("mic: lpi pinctrl map fail");
+        return false;
+    }
+    static const struct {unsigned pin, shift; uint32_t pull;} lpiPins[3] = {{0u, 0u, 0u}, {1u, 2u, 2u}, {2u, 4u, 2u}};
+    uint32_t sv = rd32(gMic.slewW, 0u);
+    for (unsigned i = 0; i < 3u; ++i) {
+        wr32(gMic.lpiW, lpiPins[i].pin * 0x1000ULL, (1u << 2) | lpiPins[i].pull); // func1, 2 mA, bus-hold on data
+        sv = (sv & ~(3u << lpiPins[i].shift)) | (1u << lpiPins[i].shift);
+    }
+    wr32(gMic.slewW, 0u, sv);
+
+    // 5. VA macro (fsgen + broadcast + SWR gate) & TX macro (MCLK + FS_CNT + SWR gate)
+    if (!mapWin(gMic.vaW, kVaMacroBase, 0x1000) || !mapWin(gMic.txW, kTxMacroBase, 0x1000)) {
+        say("mic: va/tx macro map fail");
+        return false;
+    }
+    wr32(gMic.vaW, 0x0u, rd32(gMic.vaW, 0x0u) | 1u);
+    wr32(gMic.vaW, 0x4u, rd32(gMic.vaW, 0x4u) | 3u);
+    wr32(gMic.vaW, 0x4u, (rd32(gMic.vaW, 0x4u) & ~2u) | 1u);
+    wr32(gMic.vaW, 0x80u, rd32(gMic.vaW, 0x80u) | 2u);
+    for (uint32_t r = 0xd0u; r <= 0xd8u; r += 4u) wr32(gMic.vaW, r, (rd32(gMic.vaW, r) & ~0xeeu) | 0xccu);
+    wr32(gMic.vaW, 0x8u, rd32(gMic.vaW, 0x8u) | 2u);
+    wr32(gMic.vaW, 0x8u, rd32(gMic.vaW, 0x8u) | 1u);
+    wr32(gMic.vaW, 0x8u, rd32(gMic.vaW, 0x8u) & ~2u);
+
+    wr32(gMic.txW, 0x90u, rd32(gMic.txW, 0x90u) | 1u);
+    wr32(gMic.txW, 0x0u, rd32(gMic.txW, 0x0u) | 1u);
+    wr32(gMic.txW, 0x4u, rd32(gMic.txW, 0x4u) | 1u);
+    wr32(gMic.txW, 0x8u, rd32(gMic.txW, 0x8u) | 2u);
+    wr32(gMic.txW, 0x8u, rd32(gMic.txW, 0x8u) | 1u);
+    wr32(gMic.txW, 0x8u, rd32(gMic.txW, 0x8u) & ~2u);
+    IOSleep(2);
+
+    // 6. TX SoundWire Master v1.5.1 (0x03230000)
+    if (!mapWin(gMic.swrW, kSwrTxBase, 0x2000)) {
+        say("mic: swr tx map fail");
+        return false;
+    }
+    const uint32_t swrVer = rd32(gMic.swrW, 0x000u);
+    const uint32_t swrParams = rd32(gMic.swrW, 0x100u);
+    say("mic: swr2 ver=%x params=%x va0=%x tx0=%x", swrVer, swrParams, rd32(gMic.vaW, 0x0u), rd32(gMic.txW, 0x0u));
+    if (swrVer == 0 || swrVer == 0xffffffffu || (swrVer >> 16) != 0x0105u) {
+        say("mic: unexpected swr2 version %x", swrVer);
+        return false;
+    }
+    wr32(gMic.swrW, 0x008u, 1u); // SW_RESET
+    IOSleep(2);
+    wr32(gMic.swrW, 0x101cu, (1u << 3) | 7u); // 50 rows x 16 cols
+    wr32(gMic.swrW, 0x500u, 1u);              // auto enumeration
+    wr32(gMic.swrW, 0x204u, 0x1ffffu);        // interrupt mask
+    wr32(gMic.swrW, 0x1048u, (rd32(gMic.swrW, 0x1048u) & ~(0x1fu << 17)) | (0x1fu << 17)); // no-pings=31
+    wr32(gMic.swrW, 0x1044u, 1u << 1);        // SWRM_MCP_BUS_CLK_START (BIT 1 on v1.5.1)
+    wr32(gMic.swrW, 0x314u, 7u | (1u << 31)); // 7 retries + continue on cmd ignore
+    wr32(gMic.swrW, 0x004u, 1u);              // COMP enable
+    wr32(gMic.swrW, 0x004u, 2u);              // IRQ pulse
+    wr32(gMic.swrW, 0x208u, 0xffffffffu);     // clear interrupts
+    wr32(gMic.swrW, 0x210u, 0u);              // keep CPU IRQ disabled (polled)
+    wr32(gMic.swrW, 0x004u, 3u);              // COMP enable + IRQ pulse
+
+    for (unsigned i = 0; i < 500u && !(rd32(gMic.swrW, 0x014u) & 1u); ++i) IOSleep(1);
+    const uint32_t compSt = rd32(gMic.swrW, 0x014u);
+    uint32_t slaves = 0;
+    for (unsigned i = 0; i < 200u && !((slaves = rd32(gMic.swrW, 0x1090u)) & 0x3fffcu); ++i) IOSleep(5);
+    const uint32_t irqSt = rd32(gMic.swrW, 0x200u);
+    const uint32_t mcpSt = rd32(gMic.swrW, 0x104cu);
+    if (!(slaves & 0x3fffcu)) {
+        say("mic: no swr slave attached (comp=%x mcp=%x slv=%x irq=%x lpi0=%x slew=%x)",
+            compSt, mcpSt, slaves, irqSt, rd32(gMic.lpiW, 0u), rd32(gMic.slewW, 0u));
+        return false;
+    }
+    uint8_t dev = 1u;
+    while (dev < 11u && ((slaves >> (2u * dev)) & 3u) == 0) ++dev;
+    gMic.swrDev = dev;
+    const uint32_t devId1 = rd32(gMic.swrW, 0x530u + 8u * dev);
+    const uint32_t devId2 = rd32(gMic.swrW, 0x534u + 8u * dev);
+
+    uint8_t id0 = 0, id1 = 0, efuse = 0;
+    const bool idOk = swrRead(dev, 0x50u, &id0) && swrRead(dev, 0x51u, &id1) && swrRead(dev, 0x34b0u, &efuse);
+    say("mic: swr dev=%u slv=%x comp=%x devid=%08x/%08x scp=%02x%02x efuse=%02x (rdOk=%u err=%u)",
+        dev, slaves, compSt, devId1, devId2, id1, id0, efuse, idOk, gMic.swrReadErrs);
+    if (!idOk) return false;
+
+    // 7. WCD938x io_init (wcd938x.c)
+    bool ok = swrUpdate(dev, 0x3103u, 0x0eu, 0x0eu) && swrUpdate(dev, 0x3103u, 0x80u, 0x80u);
+    IOSleep(1);
+    ok = ok && swrUpdate(dev, 0x3103u, 0x40u, 0x40u);
+    IOSleep(1);
+    ok = ok && swrUpdate(dev, 0x312au, 0x10u, 0u) && swrUpdate(dev, 0x3029u, 0xf0u, 0x80u) &&
+         swrUpdate(dev, 0x3001u, 0x80u, 0x80u) && swrUpdate(dev, 0x3001u, 0x40u, 0x40u);
+    IOSleep(10);
+    ok = ok && swrUpdate(dev, 0x3001u, 0x40u, 0u) && swrUpdate(dev, 0x345bu, 0x02u, 0x02u) &&
+         swrUpdate(dev, 0x31e1u, 0xffu, 0x14u) && swrUpdate(dev, 0x31dfu, 0x1fu, 0x08u);
+    static const uint8_t fb[5] = {0x55u, 0x44u, 0x11u, 0u, 0u};
+    for (unsigned i = 0; i < 5u && ok; ++i) ok = swrWrite(dev, (uint16_t)(0x34d0u + i), fb[i]);
+    static const uint16_t rxBiasRegs[4] = {0x306bu, 0x306eu, 0x3071u, 0x3074u};
+    for (unsigned i = 0; i < 4u && ok; ++i) ok = swrUpdate(dev, rxBiasRegs[i], 0xe0u, 0xe0u);
+    ok = ok && swrUpdate(dev, 0x308fu, 0x01u, 0u);
+    if (!ok) {say("mic: wcd938x io_init fail (rdErr=%u)", gMic.swrReadErrs); return false;}
+
+    // 8. Main bottom mic route (cas mixer_paths_overlay_static.xml handset-mic):
+    //    MICBIAS1 (2.75 V) -> AMIC1 -> ADC1 (gain 18/20) -> SWR_ADC0 (Slave DP1 ch1 -> Master DP2 ch1, lane 0, off1=1, si=1)
+    ok = swrUpdate(dev, 0x3022u, 0x3fu, 0x23u) && // MICB1 vout = 2.75 V
+         swrUpdate(dev, 0x3409u, 0xf0u, 0xf0u) && // TXD0..3 dig clk en
+         swrUpdate(dev, 0x3408u, 0x10u, 0x10u) && // ANA_TX_DIV2_CLK_EN
+         swrUpdate(dev, 0x3417u, 0x01u, 0x01u) && // TX_SC_CLK_EN
+         swrUpdate(dev, 0x3022u, 0xc0u, 0x40u) && // MICB1 enable
+         swrUpdate(dev, 0x3408u, 0x18u, 0x18u) && // ANA_TX_CLK_EN | ANA_TX_DIV2
+         swrUpdate(dev, 0x3457u, 0x03u, 0x02u) && // FS_RATE_4P8=1, NO_NOTCH=0
+         swrUpdate(dev, 0x300fu, 0x40u, 0x40u) && // HPF1_INIT = 1 (in ANA_TX_CH2 bit 6)
+         swrUpdate(dev, 0x3410u, 0x0fu, 0x03u) && // TXD0_MODE = Normal
+         swrUpdate(dev, 0x3409u, 0x10u, 0x10u) && // TXD0_CLK_EN
+         swrUpdate(dev, 0x300fu, 0x40u, 0x00u) && // HPF1_INIT = 0
+         swrUpdate(dev, 0x300eu, 0x1fu, (uint8_t)gMic.gain); // ADC1 analog gain
+    if (!ok) {say("mic: wcd938x adc1 setup fail (rdErr=%u)", gMic.swrReadErrs); return false;}
+
+    // 9. SoundWire Slave DP1 ch1 (ADC1) + Master DP2 ch1 (sm8250.dtsi swr2 port 2: si=1, off1=1, off2=0, lane=0)
+    for (uint16_t bank = 0; bank <= 0x10u && ok; bank += 0x10u) {
+        ok = swrWrite(dev, (uint16_t)(0x122u + bank), 0x01u) && // SampleCtrl1 = 1 (si=2)
+             swrWrite(dev, (uint16_t)(0x123u + bank), 0x00u) && // SampleCtrl2 = 0
+             swrWrite(dev, (uint16_t)(0x124u + bank), 0x01u) && // OffsetCtrl1 = 1
+             swrWrite(dev, (uint16_t)(0x125u + bank), 0x00u) && // OffsetCtrl2 = 0
+             swrWrite(dev, (uint16_t)(0x128u + bank), 0x00u);   // LaneCtrl = 0 (swr_tx_data1)
+    }
+    ok = ok && swrWrite(dev, 0x102u, 0x00u) && swrWrite(dev, 0x103u, 0x00u) && swrWrite(dev, 0x105u, 0x01u);
+    for (uint16_t bank = 0; bank <= 0x10u && ok; bank += 0x10u) ok = swrWrite(dev, (uint16_t)(0x120u + bank), 0x01u);
+    if (!ok) {say("mic: wcd938x dp1 setup fail"); return false;}
+
+    for (uint32_t bank = 0; bank < 2u; ++bank) {
+        wr32(gMic.swrW, 0x1224u + 0x40u * bank, 0x01u | (0x01u << 8) | (0x01u << 24)); // si=1, off1=1, ch1 en
+        wr32(gMic.swrW, 0x1228u + 0x40u * bank, 0x00u);                                // lane 0
+        wr32(gMic.swrW, 0x1234u + 0x40u * bank, 0xf0u);                                // hstop=15, hstart=0
+    }
+    wr32(gMic.swrW, 0x122cu, 0u);
+
+    // 10. TX macro decimator 0: SWR_ADC0 (mux0=1), SWR_MIC (cfg1=1), 150 Hz HPF, 48 kHz, clk_en, muted during analog settle
+    wr32(gMic.txW, 0x100u, (rd32(gMic.txW, 0x100u) & ~0xfu) | 1u);
+    wr32(gMic.txW, 0x104u, (rd32(gMic.txW, 0x104u) & ~3u) | 1u);
+    wr32(gMic.txW, 0x404u, (rd32(gMic.txW, 0x404u) & ~((3u << 5) | (3u << 1))) | (2u << 5));
+    wr32(gMic.txW, 0x400u, (rd32(gMic.txW, 0x400u) & ~0x3fu) | 4u | 0x10u);
+    wr32(gMic.txW, 0x400u, rd32(gMic.txW, 0x400u) | 0x20u);
+
+    // 11. Short capture self-test over Q6AFE TX_CDC_DMA_TX_3 -> Q6ADM TX -> Q6ASM capture
+    if (!startDspInput(dmaW, true)) {
+        say("mic: selftest dsp start failed");
+        return false;
+    }
+    IOSleep(300);
+    wr32(gMic.txW, 0x400u, rd32(gMic.txW, 0x400u) & ~0x10u); // unmute DEC0 after analog settle
+
+    const uint32_t targetPeriods = gMic.mode == 1u ? 100u : 50u;
+    uint32_t back = 0, peak = 0, nonzero = 0, totalBytes = 0;
+    uint64_t sumAbs = 0, totalSamples = 0;
+    while (back < targetPeriods) {
+        if (!waitAprRsp(CAS_ASM_DATA_EVENT_READ_DONE_V2, 0, 1000u, slot, rsp, nullptr)) {
+            say("mic: selftest read timeout at %u/%u (gfsr=%x)", back, targetPeriods, rd32(gSmmuW, 0x48u));
+            break;
+        }
+        if (gMic.inFlight) gMic.inFlight--;
+        if (rsp.payload_size >= 12u) {
+            const uint32_t st = cas_apr_le32(rsp.payload + 0);
+            const uint32_t lsw = cas_apr_le32(rsp.payload + 4);
+            const uint32_t sz = rsp.payload_size >= 20u ? cas_apr_le32(rsp.payload + 16) : 0u;
+            const uint32_t off = rsp.payload_size >= 24u ? cas_apr_le32(rsp.payload + 20) : 0u;
+            if (!gMic.readDoneLogged) {
+                gMic.readDoneLogged = true;
+                say("mic selftest[0]: st=%x lsw=%x msw=%x hdl=%x sz=%u off=%u tok=%u len=%u",
+                    st, lsw, cas_apr_le32(rsp.payload + 8),
+                    rsp.payload_size >= 16u ? cas_apr_le32(rsp.payload + 12) : 0u, sz, off, rsp.token, rsp.payload_size);
+            }
+            const uint32_t rel = lsw >= (uint32_t)kCapBufPa ? (lsw - (uint32_t)kCapBufPa) : (rsp.token % kSlots) * kSlotStride;
+            const uint32_t s = (rel / kSlotStride) % kSlots;
+            const uint32_t byteOff = off < kCapPeriodBytes ? (off & ~1u) : 0u;
+            const uint32_t avail = kCapPeriodBytes - byteOff;
+            const uint32_t bytes = (sz && sz <= avail) ? (sz & ~1u) : avail;
+            const uint32_t count = bytes / 2u;
+            __asm__ volatile("dsb sy" ::: "memory");
+            const int16_t *p = reinterpret_cast<const int16_t *>(const_cast<uint8_t *>(dmaW.va + kCapBufOff + s * kSlotStride + byteOff));
+            if (back >= kInFlight) {
+                for (uint32_t i = 0; i < count; ++i) {
+                    const uint32_t mag = (uint32_t)(p[i] < 0 ? -(int32_t)p[i] : (int32_t)p[i]);
+                    sumAbs += mag;
+                    totalSamples++;
+                    if (mag > peak) peak = mag;
+                    if (mag) nonzero++;
+                }
+            }
+            totalBytes += bytes;
+        }
+        back++;
+        if (back + gMic.inFlight < targetPeriods) askCapPeriod();
+    }
+    stopDspInput("selftest", true);
+    const uint32_t meanAbs = totalSamples ? (uint32_t)(sumAbs / totalSamples) : 0u;
+    say("mic: selftest done in %llums: %u/%u periods, %u B, peak=%u mean=%u nz=%u/%llu err=%u",
+        (unsigned long long)(nowMs() - t0), back, targetPeriods, totalBytes, peak, meanAbs,
+        nonzero, (unsigned long long)totalSamples, gMic.readDoneErr);
+    gMic.hwReady = (back >= (targetPeriods / 2u)) && (gMic.readDoneErr == 0u);
+    return gMic.hwReady;
+}
+
 void serveCoreAudio(const Window &dmaW, uint16_t i2sLine, bool ampsReady) {
     if (!setupSharedHal() || !publishHalService()) {
         say("hal service setup failed");
         return;
     }
-    __atomic_store_n(&gSvc.ctl->state, gSvc.ctl->state | ShengAudioOutputReady, __ATOMIC_RELEASE);
+    const bool enableInput = (gMic.mode >= 2u) && gMic.hwReady;
+    const uint32_t readyBits = ShengAudioOutputReady | (enableInput ? ShengAudioInputReady : 0u);
+    __atomic_store_n(&gSvc.ctl->state, gSvc.ctl->state | readyBits, __ATOMIC_RELEASE);
     __atomic_store_n(&gSvc.serving, 1u, __ATOMIC_RELEASE);
-    say("ShengAudio CoreAudio HAL service published and serving");
+    say("ShengAudio CoreAudio HAL service published and serving (inReady=%u)", enableInput ? 1u : 0u);
 
     RxSlot slot;
     CasAprPacket rsp;
@@ -1050,21 +1609,34 @@ void serveCoreAudio(const Window &dmaW, uint16_t i2sLine, bool ampsReady) {
             }
         }
 
+        if (enableInput && !gMic.disabled) {
+            if (want & ShengAudioInputRunning) {
+                gMic.stopAsked = 0;
+                if (!gMic.running) {
+                    if (!startDspInput(dmaW, false)) {
+                        if (++gMic.failCount >= 3u) {
+                            gMic.disabled = true;
+                            say("mic: disabled after %u start failures", gMic.failCount);
+                        }
+                    } else {
+                        gMic.failCount = 0;
+                    }
+                }
+            } else if (gMic.running) {
+                if (!gMic.stopAsked) gMic.stopAsked = nowMs();
+                else if (nowMs() - gMic.stopAsked >= kKeepMs) {
+                    gMic.stopAsked = 0;
+                    stopDspInput("idle");
+                }
+            }
+        }
+
         bool processed = false;
         while (popRx(slot)) {
             processed = true;
             if (cas_apr_parse(slot.data, slot.length, &rsp) != 0) continue;
             if (rsp.opcode == CAS_ASM_DATA_EVENT_WRITE_DONE_V2 && gSvc.running) {
-                gSvc.lastDoneMs = nowMs();
-                if (gSvc.inFlight) gSvc.inFlight--;
-                if (gSvc.primeRemain) {
-                    gSvc.primeRemain--;
-                } else {
-                    gSvc.done++;
-                    gSvc.ctl->out_frames = (gSvc.done - gSvc.first) * kPeriodFrames;
-                    syncPlayback();
-                }
-                while (gSvc.inFlight < kInFlight && submitRingPeriod(dmaW, gSvc.next)) gSvc.next++;
+                handleHalWriteDone(dmaW);
                 if (ampsReady && ++pollCounter >= 200u) {
                     pollCounter = 0;
                     if (!checkOneAmpFault("hal-run", gSvc.ampPollIdx++)) {
@@ -1072,6 +1644,8 @@ void serveCoreAudio(const Window &dmaW, uint16_t i2sLine, bool ampsReady) {
                         break;
                     }
                 }
+            } else if (rsp.opcode == CAS_ASM_DATA_EVENT_READ_DONE_V2 && gMic.running) {
+                handleHalReadDone(rsp, dmaW);
             }
         }
 
@@ -1079,7 +1653,15 @@ void serveCoreAudio(const Window &dmaW, uint16_t i2sLine, bool ampsReady) {
             say("hal dsp stall (inFlight=%u gfsr=%x)", gSvc.inFlight, rd32(gSmmuW, 0x48));
             stopDspOutput("dsp-stall");
         }
-        if (!processed) waitEventMs(gSvc.running ? 20u : 250u);
+        if (gMic.running && nowMs() - gMic.lastDoneMs > 500u) {
+            say("mic dsp stall (inFlight=%u gfsr=%x)", gMic.inFlight, rd32(gSmmuW, 0x48));
+            stopDspInput("dsp-stall");
+            if (++gMic.failCount >= 3u) {
+                gMic.disabled = true;
+                say("mic: disabled after %u stalls", gMic.failCount);
+            }
+        }
+        if (!processed) waitEventMs((gSvc.running || gMic.running) ? 20u : 250u);
     }
 }
 
@@ -1097,6 +1679,11 @@ void audioThread(void *, wait_result_t) {
     uint32_t diag = 0;
     PE_parse_boot_argn("cas-audio-diag", &diag, sizeof diag);
     gDiag = diag != 0;
+    gMic.mode = 0u;
+    gMic.gain = 18u;
+    PE_parse_boot_argn("cas-mic", &gMic.mode, sizeof gMic.mode);
+    PE_parse_boot_argn("cas-mic-gain", &gMic.gain, sizeof gMic.gain);
+    if (gMic.gain > 20u) gMic.gain = 20u;
     // Playback line: the machine driver's qcom,msm-mi2s-tx-lines is 2, i.e. AFE_PORT_I2S_SD1 (TLMM GPIO137).
     uint32_t sdLine = 2u;
     PE_parse_boot_argn("cas-audio-sd", &sdLine, sizeof sdLine);
@@ -1166,6 +1753,7 @@ void audioThread(void *, wait_result_t) {
     }
     memset(const_cast<uint8_t *>(dmaW.va), 0, kDmaBufBytes);
     cacheClean(dmaW.va, kDmaBufBytes);
+    gActiveDmaW = &dmaW;
 
     if (!setupAudioSmmu()) {
         unmapWin(dmaW);
@@ -1225,6 +1813,12 @@ void audioThread(void *, wait_result_t) {
         ampsReady = true;
         say("amps initialized (0x40 slot 1, 0x42 slot 0, gain %u)", gainStep);
         if (gDiag) dumpAmpState("init");
+    }
+
+    // Stage 3 (cas-mic=1/2): optional WCD938x SoundWire microphone bring-up + self-test (failure never blocks speakers)
+    if (gMic.mode >= 1u) {
+        const bool micOk = micBringUp(dmaW);
+        say("mic: bring-up %s (mode=%u gain=%u)", micOk ? "OK" : "FAILED", gMic.mode, gMic.gain);
     }
 
     // Stage 2 (cas-audio=3): publish ShengAudio CoreAudio HAL service immediately without boot tone.
@@ -1288,7 +1882,7 @@ void audioThread(void *, wait_result_t) {
         len = cas_apr_asm_set_volume(pkt, sizeof pkt, gToken++, kAsmSession, kAsmStream, CAS_VOL_UNITY_GAIN);
         if (sendBasicCmd("asm-vol", pkt, len, CAS_ASM_STREAM_CMD_SET_PP_PARAMS_V2)) say("asm unity gain set");
 
-        len = cas_apr_asm_mem_map(pkt, sizeof pkt, kAsmSession, (uint32_t)kDmaBufPa, kDmaBufMsw, kDmaBufBytes);
+        len = cas_apr_asm_mem_map(pkt, sizeof pkt, kAsmSession, (uint32_t)kDmaBufPa, kDmaBufMsw, kPlayBufBytes);
         {
             uint32_t errSt = 0xffffffffu;
             if (!sendApr(pkt, len) || !waitAprRsp(CAS_ASM_CMDRSP_SHARED_MEM_MAP, CAS_ASM_CMD_SHARED_MEM_MAP_REGIONS, 2000u, slot, rsp, &errSt) ||
