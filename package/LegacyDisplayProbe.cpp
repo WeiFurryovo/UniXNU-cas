@@ -788,6 +788,10 @@ void native_legacy_display_late_probe(void) {
     // polls it, which votes each domain once its cores are up.
     extern void sheng_cpufreq_probe(void);
     sheng_cpufreq_probe();
+    // Clean software shutdown & reboot (cas-reset=1/2, CasReset.cpp): pre-maps IMEM/PS_HOLD/PM8150 PON
+    // before ButtonProbe starts polling the observer channel, and hooks PE_halt_restart.
+    extern void cas_reset_probe(void);
+    cas_reset_probe();
     // Power and volume keys (cas-bt=<n>, UniXNU-alioth's ButtonProbe): a thread reads the PM8150 PON and GPIO 6 levels
     // through the SPMI arbiter and hands each change to the HID device's report 2 (touch/NativeHidInput.cpp).
     extern void cas_buttons_probe(void);

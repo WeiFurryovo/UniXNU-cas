@@ -8,3 +8,4 @@ cas-gpu-mig-grant.patch
 cas-page-size-sysctl.patch
 cas-cpu-idle.patch
 cas-amp.patch
+cas-unmount-ro-root.patch

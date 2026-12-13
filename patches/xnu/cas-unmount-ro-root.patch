@@ -1,0 +1,15 @@
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -4256,6 +4256,12 @@ unmount_callback(mount_t mp, void *arg)
+ 	if (uip->u_only_non_system
+ 	    && ((mp->mnt_flag & MNT_ROOTFS) || (mp->mnt_kern_flag & MNTK_SYSTEM))) { //MNTK_BACKS_ROOT
+ 		printf("unmount(%d) %s skipped\n", uip->u_only_non_system, mntname);
++		mount_iterdrop(mp);     // VFS_ITERATE_CB_DROPREF
++	} else if (!uip->u_only_non_system
++	    && ((mp->mnt_flag & (MNT_ROOTFS | MNT_RDONLY)) == (MNT_ROOTFS | MNT_RDONLY))) {
++		// cas: OwnerData (/private/var) and SystemCryptex (union-mounted on /) already flushed and unmounted in pass 1;
++		// unmounting the read-only MNT_ROOTFS OS volume spins at 100% CPU inside apfs_vfsop_unmount after MNT_UNION teardown.
++		printf("unmount(%d) %s skipped (ro rootfs)\n", uip->u_only_non_system, mntname);
+ 		mount_iterdrop(mp);     // VFS_ITERATE_CB_DROPREF
+ 	} else {
+ 		printf("unmount(%d) %s\n", uip->u_only_non_system, mntname);

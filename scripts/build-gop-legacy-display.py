@@ -48,6 +48,7 @@ require(OBJCOPY, 'llvm-objcopy not found')
 PROBE_SOURCE = ROOT / 'kits/cas/LegacyDisplayProbe.cpp'
 KEYSTORE_SOURCE = ROOT / 'kits/cas/KeyStoreProbe.cpp'
 CPUFREQ_SOURCE = ROOT / 'kits/cas/CpuFreqProbe.cpp'
+RESET_SOURCE = ROOT / 'kits/cas/CasReset.cpp'
 BUTTONS_SOURCE = ROOT / 'kits/cas/ButtonProbe.cpp'
 ADSP_SOURCE = ROOT / 'kits/cas/AdspProbe.cpp'
 AUDIO_SOURCE = ROOT / 'kits/cas/AudioProbe.cpp'
@@ -302,6 +303,10 @@ run([str(KEYSTORE_SOURCE) if x == str(PROBE_SOURCE) else str(keystore_probe_obj)
 cpufreq_obj = OUT / 'CpuFreqProbe.o'
 run([str(CPUFREQ_SOURCE) if x == str(PROBE_SOURCE) else str(cpufreq_obj) if x == str(probe_obj) else x
      for x in command], cwd=record['directory'])
+# Clean software shutdown & reboot (cas-reset=1/2, CasReset.cpp): PM8150 PON + IMEM + SCM PS_HOLD -> PE_halt_restart.
+reset_obj = OUT / 'CasReset.o'
+run([str(RESET_SOURCE) if x == str(PROBE_SOURCE) else str(reset_obj) if x == str(probe_obj) else x
+     for x in command] + ['-I', str(ROOT / 'kits/cas')], cwd=record['directory'])
 # The power and volume keys (UniXNU-alioth's ButtonProbe), same recipe; the display probe starts its thread.
 buttons_obj = OUT / 'ButtonProbe.o'
 run([str(BUTTONS_SOURCE) if x == str(PROBE_SOURCE) else str(buttons_obj) if x == str(probe_obj) else x
@@ -368,12 +373,12 @@ archive.unlink(missing_ok=True)
 touch = ROOT / 'build/cas-touch'
 touch_objects = [touch / name for name in ('NativeHidInput.late.o', 'hid-original-bindings.o', 'UmiFtsTouch.o', 'HidInputProbe.o')]
 require(all(o.is_file() for o in touch_objects), 'no touch objects; build-cas-touch.py must run before this script')
-run([AR, 'rcs', archive, late, OUT / 'original-bindings.o', probe_obj, presenter_late, keystore_probe_obj, keystore_late, cpufreq_obj, buttons_obj, adsp_obj, audio_obj, audio_svc_late, bat_late, bl_late,
+run([AR, 'rcs', archive, late, OUT / 'original-bindings.o', probe_obj, presenter_late, keystore_probe_obj, keystore_late, cpufreq_obj, reset_obj, buttons_obj, adsp_obj, audio_obj, audio_svc_late, bat_late, bl_late,
      *wifinet_objects, *touch_objects])
 # build-xnu-4k-baseline.sh rehashes these sources (relative to the tree) before linking the archive.
 sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
            ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp', ROOT / 'drivers/GopFramebuffer/NativeGOPWire.h',
-           PROBE_SOURCE, KEYSTORE_SOURCE, CPUFREQ_SOURCE, BUTTONS_SOURCE, ADSP_SOURCE, AUDIO_SOURCE, AUDIO_SERVICE_SOURCE, BATTERY_SOURCE, BACKLIGHT_SOURCE, ROOT / 'kits/cas/ShengAudioAbi.h', ROOT / 'kits/cas/ButtonsCore.h', *sorted((ROOT / 'kits/cas/touch').glob('*.[ch]*')), ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
+           PROBE_SOURCE, KEYSTORE_SOURCE, CPUFREQ_SOURCE, RESET_SOURCE, BUTTONS_SOURCE, ADSP_SOURCE, AUDIO_SOURCE, AUDIO_SERVICE_SOURCE, BATTERY_SOURCE, BACKLIGHT_SOURCE, ROOT / 'kits/cas/ShengAudioAbi.h', ROOT / 'kits/cas/ButtonsCore.h', *sorted((ROOT / 'kits/cas/touch').glob('*.[ch]*')), ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
            OUT / 'OriginalLegacyFramebufferABI.h', *([WIFINET_SOURCE] if wifinet_objects else [])]
 (OUT / 'build-report.json').write_text(json.dumps(dict(
     source_sha256={str(path.relative_to(ROOT)): sha(path) for path in sources},
