@@ -4,8 +4,8 @@
 // Hooks XNU's PE_halt_restart (IOPlatformExpert::haltRestart) so iPadOS "Shut Down" (kPEHaltCPU)
 // and "Restart" (kPERestartCPU / kPEPanicRestartCPU) perform a real PM8150 PON + Qualcomm SCM
 // PS_HOLD sequence instead of spinning in halt_all_cpus():
-//   cas-reset=0 (default): disabled, zero hardware accesses.
-//   cas-reset=1:           clean shutdown (PON_POWER_OFF_TYPE_SHUTDOWN = 4),
+//   cas-reset=0:           disabled, zero hardware accesses.
+//   cas-reset=1 (default): clean shutdown (PON_POWER_OFF_TYPE_SHUTDOWN = 4),
 //                          clean reboot straight to fastboot (IMEM 0x77665500 + PON spare 2<<shift
 //                          + PON_POWER_OFF_TYPE_HARD_RESET = 7).
 //   cas-reset=2:           clean shutdown, normal reboot (IMEM 0x77665501 + PON spare 0x20<<shift
@@ -281,8 +281,9 @@ extern "C" void cas_reset_probe(void) {
     if (probed) return;
     probed = true;
 
-    uint32_t mode = 0;
-    if (!PE_parse_boot_argn("cas-reset", &mode, sizeof mode) || (mode != 1u && mode != 2u)) {
+    uint32_t mode = 1u;
+    PE_parse_boot_argn("cas-reset", &mode, sizeof mode);
+    if (mode != 1u && mode != 2u) {
         return;
     }
     gMode = mode;

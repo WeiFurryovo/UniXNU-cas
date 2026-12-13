@@ -58,7 +58,7 @@ volume = "CAS_IOS17"
 # gpu_addon in the ignored unixnu.local.toml; the kernel installs it only with sheng-gpu-addon=1), so 144 MiB. uefi-cas
 # CAS_PAYLOAD_SIZE and scripts/cas_bootimg.py RAMDISK_MAX allow up to 192 MiB, ABL's fastboot download 768 MiB. The boot image
 # is larger than the 128 MiB boot partition: it is for fastboot boot only.
-size_mib = 144
+size_mib = 176
 loader = "firmware"
 title = "cas iPadOS 17"
 timeout = 3
@@ -119,7 +119,13 @@ panic_screen = true
 # The diagnostic banner (cas-banner=1, BootProgressMin.c: key store, SMP, Data store, touch and CPU frequency rows over
 # the bottom of the frame) is off now that the home screen is reached; add the argument back to see it. Without it the
 # banner's thread still runs, without drawing, to poll the CPU frequency vote.
-kernel_args = ["-v", "keepsyms=1", "debug=0x14e", "kt_fixed_zones=120", "sheng-pmgr=2", "native-ufs-stream=0xe0", "native-ufs-stream2=0x4e0", "native-ufs-root=1", "-apfs_shared_datavolume", "panic_on_crash_disabled=1", "offline-mobile-graphics-load=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-phase=4", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "offline-legacy-unit-scale=2", "sheng-vsync=60", "offline-key-events=1", "sheng-aks=1", "sheng-disable-watchdogd=1", "sheng-lite=1", "sheng-disable-jobs=com.apple.cryptexd,com.apple.routined", "cas-fts=1", "cas-fts-gpi=1", "offline-hid-input=1", "offline-hid-home=1", "sheng-touch-hid=1", "sheng-smp=1", "armcpu-spi-ipi=0", "armcpu-self-ipi=1", "armcpu-diagnostics=1", "sheng-cpufreq=3", "sheng-data-persist=2", "cas-bt=2", "cas-gpu=12", "sheng-gpu-addon=1", "sheng-fb-bgra=1", "sheng-fb-gpu=1", "cas-fb-8bit=3", "sheng-staged-apps=1", "cas-migrate=1", "cas-clock=1794635887", "cas-rtc=1"]
+# Verified daily-driver defaults converged after rst-002 (2026-12-13):
+#   - AMP E/P cluster scheduling (cas-amp.patch) + CPU EPSS DCVS (sheng-cpufreq=4) + GPU GMU DCVS <=587 MHz + dynamic DDR BW (cas-gpu=13)
+#   - Wi-Fi QCA6390 (cas-wifi=7 cas-wifi-join=1 cas-wifi-net=1), Location (cas-loc=1), Bluetooth HCI (cas-hci=1)
+#   - Audio DSP + CoreAudio HAL stereo speakers (cas-adsp=2 cas-audio=3) + WCD938x mic (cas-mic defaults to 2, override with cas-mic=0)
+#   - Battery/charger monitor (cas-bat defaults to 2), OLED DSI0 brightness (cas-bl defaults to 2), clean shutdown/fastboot reboot (cas-reset defaults to 1)
+#   - Diagnostic log window (sheng-log=1, userdata LBA 0x3b497fb..0x3b4b7fa)
+kernel_args = ["-v", "keepsyms=1", "debug=0x14e", "kt_fixed_zones=120", "sheng-pmgr=2", "native-ufs-stream=0xe0", "native-ufs-stream2=0x4e0", "native-ufs-root=1", "-apfs_shared_datavolume", "panic_on_crash_disabled=1", "offline-mobile-graphics-load=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-phase=4", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "offline-legacy-unit-scale=2", "sheng-vsync=60", "offline-key-events=1", "sheng-aks=1", "sheng-disable-watchdogd=1", "sheng-lite=1", "sheng-disable-jobs=cryptexd,routined", "cas-fts=1", "cas-fts-gpi=1", "offline-hid-input=1", "offline-hid-home=1", "sheng-touch-hid=1", "sheng-smp=1", "armcpu-spi-ipi=0", "armcpu-self-ipi=1", "sheng-cpufreq=4", "sheng-data-persist=2", "cas-bt=2", "cas-gpu=13", "sheng-gpu-addon=1", "sheng-fb-bgra=1", "sheng-fb-gpu=1", "cas-fb-8bit=3", "sheng-staged-apps=1", "cas-clock=1794635887", "cas-rtc=1", "cas-wifi=7", "cas-wifi-join=1", "cas-wifi-net=1", "cas-keep=CommCenter", "cas-loc=1", "cas-hci=1", "sheng-no-lc=1", "cas-adsp=2", "cas-audio=3", "sheng-log=1"]
 
 [payload.adt]
 chip_id = "8011"

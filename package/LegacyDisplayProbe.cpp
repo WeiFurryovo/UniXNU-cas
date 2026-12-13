@@ -806,11 +806,12 @@ void native_legacy_display_late_probe(void) {
     // Stage 1b/2 speaker bring-up (cas-audio=2/3, AudioProbe.cpp): registers GLINK "apr_audio_svc" before the DSP opens it.
     extern void cas_audio_probe(void);
     cas_audio_probe();
-    // Battery fuel gauge & charger monitor (cas-bat=1/2, CasBattery.cpp): read-only SE15 I2C (BQ28Z610 + BQ25790) -> IOPMPowerSource.
+    // Battery fuel gauge & charger monitor (cas-bat=0/1/2, default 2; CasBattery.cpp): read-only SE15 I2C (BQ28Z610 + BQ25790) -> IOPMPowerSource.
     {
         static bool batStarted;
-        uint32_t batMode = 0;
-        if (!batStarted && PE_parse_boot_argn("cas-bat", &batMode, sizeof batMode) && batMode > 0u) {
+        uint32_t batMode = 2u;
+        PE_parse_boot_argn("cas-bat", &batMode, sizeof batMode);
+        if (!batStarted && batMode > 0u) {
             batStarted = true;
             extern void cas_battery_static_init(void) __asm__("__GLOBAL__sub_I_CasBattery.cpp");
             extern void cas_battery_start_service(uint32_t mode);
@@ -821,11 +822,12 @@ void native_legacy_display_late_probe(void) {
             }
         }
     }
-    // OLED panel brightness control (cas-bl=1/2, CasBacklight.cpp): DSI0 TPG FIFO DCS 0x51 -> AppleARMBacklight.
+    // OLED panel brightness control (cas-bl=0/1/2, default 2; CasBacklight.cpp): DSI0 TPG FIFO DCS 0x51 -> AppleARMBacklight.
     {
         static bool blStarted;
-        uint32_t blMode = 0;
-        if (!blStarted && PE_parse_boot_argn("cas-bl", &blMode, sizeof blMode) && blMode > 0u) {
+        uint32_t blMode = 2u;
+        PE_parse_boot_argn("cas-bl", &blMode, sizeof blMode);
+        if (!blStarted && blMode > 0u) {
             blStarted = true;
             extern void cas_backlight_static_init(void) __asm__("__GLOBAL__sub_I_CasBacklight.cpp");
             extern void cas_backlight_start_service(uint32_t mode);

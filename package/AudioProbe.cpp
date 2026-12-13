@@ -1679,7 +1679,7 @@ void audioThread(void *, wait_result_t) {
     uint32_t diag = 0;
     PE_parse_boot_argn("cas-audio-diag", &diag, sizeof diag);
     gDiag = diag != 0;
-    gMic.mode = 0u;
+    gMic.mode = (gAudioMode >= 3u) ? 2u : 0u;
     gMic.gain = 18u;
     PE_parse_boot_argn("cas-mic", &gMic.mode, sizeof gMic.mode);
     PE_parse_boot_argn("cas-mic-gain", &gMic.gain, sizeof gMic.gain);
